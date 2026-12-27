@@ -8,19 +8,25 @@ sentence. Anything uncertain (no single matching event, a camera that is off, pi
 falls back to the small pictures Frigate sent along.
 
 When the person is small in the picture, the model is first asked "is there really a person?" about an enlarged
-picture, because a detector sometimes marks a tree, a bin or a light. Only if it says no to every picture does the text
-say that nobody is clearly visible. The alert itself never depends on the text.
+picture, because a detector sometimes marks a tree, a bin or a light. Only if it says no to two different pictures does
+the text say that nobody is clearly visible. The alert itself never depends on the text.
+
+Frigate forgets a description that arrives while the person is still moving, so this service keeps its own answers for a
+while and alerts.py can ask for them.
 
 All settings come from environment variables; see README.md. Keys, pictures and descriptions are never logged.
 """
 import base64
+import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -38,7 +44,7 @@ CONTROL_URL = common.address("ALERT_CONTROL_URL")    # the same optional feed th
 VISION_URL = common.address("VISION_URL")            # up to and including /v1
 VISION_MODEL = common.text("VISION_MODEL")
 VISION_KEY = common.secret("VISION_KEY")
-VISION_TIMEOUT = common.number("VISION_TIMEOUT_SECONDS", 35, 5, 300)   # for one question
+VISION_TIMEOUT = common.number("VISION_TIMEOUT_SECONDS", 35, 5, 110)   # for one question
 VISION_EXTRA = common.json_object("VISION_EXTRA_BODY")
 PICTURES = common.number("PICTURE_COUNT", 3, 0, 6)   # 0: only the pictures Frigate sends
 PERSON_CHECK = common.switch("PERSON_CHECK", "1")
@@ -56,7 +62,7 @@ for _camera, _value in common.pairs("CAMERA_HORIZONS").items():
     if not 0 <= HORIZON[_camera] < 1:
         common.fail("CAMERA_HORIZONS must look like driveway:0.12,porch:0.3 (from 0 up to 1)")
 
-Image.MAX_IMAGE_PIXELS = 16_000_000
+MAX_PIXELS = 16_000_000
 BUSY = threading.BoundedSemaphore(3)
 STATS = {"described": 0, "failed": 0, "sharp": 0, "frigate_pictures": 0}
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -69,8 +75,13 @@ SHARP_SIDE, SHARP_MARGIN = 448, 1.5
 SMALL = 0.2                       # a person less tall than this part of the picture gets the "is it a person?" check
 LOOK_SIDE, LOOK_MARGIN = 336, 2
 LOOK_TIMEOUT = 8                  # seconds; if the check fails or is slow, the description is made as usual
-CANDIDATE_AGE = 10                # an early request arrives within seconds of the event start
-CLAIMED = {}
+TOTAL = 110                       # seconds for one whole request; Frigate itself stops waiting after 120
+BODY_TIMEOUT = 15                 # seconds for receiving a request
+CANDIDATE_AGE = 30                # Frigate usually asks within seconds, but later for something that hardly moves
+RETRY_AGE = 150                   # Frigate repeats a failed request; the repeat must not be matched with another event
+CLAIMED, RECENT = {}, {}
+ANSWERS, KEEP = {}, 3600           # descriptions by event, and how many seconds they are kept (in memory only)
+WHICH = re.compile(r"twoknock event (\S+)")   # Frigate fills this in, see examples/frigate.yml
 CLAIM_LOCK = threading.Lock()
 
 SHARP_PROMPT = '''These images show one security camera event in time order. The first image is less sharp than the others. Write one short, plain sentence (at most 20 words) saying what the person is doing. Always say "person" or "child".
@@ -83,6 +94,7 @@ LOOK_PROMPT = '''A security camera marked the middle of this picture as a possib
 Is there really a person in this picture? A blurry or partly hidden person counts. Answer with one word: yes or no.'''
 
 UNCLEAR = "Possible person, but nobody is clearly visible. The picture may be unclear, so check the camera."
+VAGUE = "Person detected, but the AI could not describe them clearly. Check the camera."
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -91,7 +103,65 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+class Deadline:
+    """For a socket: every send and read gets only the time that is left, so a trickle of data can't stretch a limit."""
+    deadline = 0
+
+    def limit(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Out of time")
+        self.settimeout(left)
+
+    def recv_into(self, *args):
+        self.limit()
+        return super().recv_into(*args)
+
+    def send(self, *args):
+        self.limit()
+        return super().send(*args)
+
+    def sendall(self, *args):
+        self.limit()
+        return super().sendall(*args)
+
+
+class PlainSocket(Deadline, socket.socket):
+    pass
+
+
+class TlsSocket(Deadline, ssl.SSLSocket):
+    pass
+
+
+class PlainConnection(http.client.HTTPConnection):
+    def connect(self):
+        deadline = time.monotonic() + self.timeout
+        super().connect()
+        self.sock = PlainSocket(fileno=self.sock.detach())
+        self.sock.deadline = deadline
+
+
+class TlsConnection(http.client.HTTPSConnection):
+    def connect(self):
+        deadline = time.monotonic() + self.timeout
+        super().connect()   # makes a TlsSocket, because the context below says so
+        self.sock.deadline = deadline
+
+
+class PlainHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(PlainConnection, request)
+
+
+class TlsHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(TlsConnection, request, context=TLS)
+
+
+TLS = ssl.create_default_context()
+TLS.sslsocket_class = TlsSocket
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect, PlainHandler, TlsHandler)
 
 
 def log(**fields):
@@ -107,10 +177,16 @@ def encode(image, side, quality=75):
     return base64.b64encode(buffer.getvalue()).decode()
 
 
+def read_image(raw):
+    """Looks at the format and size before the pixels are unpacked."""
+    with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG")) as source:
+        if source.width * source.height > MAX_PIXELS:
+            raise ValueError("Picture too large")
+        return source.convert("RGB")
+
+
 def shrink(raw, side):
-    with Image.open(io.BytesIO(raw)) as source:
-        image = source.convert("RGB")
-    return encode(image, side)
+    return encode(read_image(raw), side)
 
 
 def enlarge(image):
@@ -122,8 +198,7 @@ def enlarge(image):
 
 def crop(raw, box, margin):
     """Square crop around the person, `margin` times the box."""
-    with Image.open(io.BytesIO(raw)) as source:
-        image = source.convert("RGB")
+    image = read_image(raw)
     W, H = image.size
     x, y, w, h = box
     side = min(max(w * W, h * H) * margin, W, H)
@@ -134,7 +209,8 @@ def crop(raw, box, margin):
 
 
 def prepare(doc):
-    """Checks Frigate's request and returns its first and last picture, resized. Its prompt is not used."""
+    """Checks Frigate's request and returns (event, pictures): the event its prompt names, if any, and its first
+    and last picture, resized. The rest of its prompt is not used."""
     if "response_format" in doc:
         raise ValueError("Only object descriptions are supported, not review summaries")
     text, images = [], []
@@ -155,7 +231,9 @@ def prepare(doc):
         raise ValueError("Prompt too long")
     if len(images) > 2:
         images = [images[0], images[-1]]
-    return [shrink(base64.b64decode(encoded, validate=True), 384) for encoded in images]
+    which = WHICH.search("\n".join(text))
+    return (which[1] if which and EVENT_ID.fullmatch(which[1]) else None,
+            [shrink(base64.b64decode(encoded, validate=True), 384) for encoded in images])
 
 
 # --- what Frigate knows ----------------------------------------------------------------------------------------------
@@ -168,10 +246,15 @@ def fetch(url, timeout=2, limit=5_000_000):
     return raw
 
 
+def frigate(path):
+    # Frigate's web server repeats an earlier answer for some seconds, unless it is asked not to.
+    return json.loads(fetch(urllib.request.Request(FRIGATE + path, headers={"X-Cache-Bypass": "1"}), limit=2_000_000))
+
+
 def private_cameras():
     """Cameras that are off in Frigate or private in the feed; None if that can't be told (then no sharp pictures)."""
     try:
-        cameras = json.loads(fetch(FRIGATE + "/api/config"))["cameras"]
+        cameras = frigate("/api/config")["cameras"]
         private = {c for c, v in cameras.items() if v.get("enabled") is not True}
         if CONTROL_URL:
             private |= common.read_control(json.loads(fetch(CONTROL_URL, timeout=1, limit=65536)))[2]
@@ -180,9 +263,34 @@ def private_cameras():
         return None
 
 
+def may_look(camera):
+    private = private_cameras()
+    return private is not None and camera not in private
+
+
+def repeated(raw):
+    """True for a request that came before with the same content, also while the first one is still being answered."""
+    digest, now = hashlib.sha256(raw).digest(), time.monotonic()
+    with CLAIM_LOCK:
+        for old in [d for d, at in RECENT.items() if at < now - RETRY_AGE]:
+            del RECENT[old]
+        before = digest in RECENT
+        RECENT[digest] = now
+        return before
+
+
+def named_event(eid, now):
+    """The event that the request names, or None when it is over or has an odd camera name."""
+    event = frigate("/api/events/" + eid)
+    with CLAIM_LOCK:
+        CLAIMED[eid] = now   # so a request without a name can't be matched with it
+    camera = event.get("camera")
+    return event if isinstance(camera, str) and NAME.fullmatch(camera) and event.get("end_time") is None else None
+
+
 def claim_event(now):
     """The one in-progress person event this early request belongs to, or None if unsure."""
-    events = json.loads(fetch(FRIGATE + "/api/events?in_progress=1&label=person&limit=50", limit=2_000_000))
+    events = frigate("/api/events?in_progress=1&label=person&limit=50")
     with CLAIM_LOCK:
         for eid in [e for e, at in CLAIMED.items() if at < now - 300]:
             del CLAIMED[eid]
@@ -249,14 +357,23 @@ def sharp_frame(camera):
 
 
 def take_pictures(camera, started, now, sleep):
-    """[(moment on Frigate's clock, JPEG)] for the pictures that arrived in time, in time order."""
-    taken, lock = [], threading.Lock()
+    """[(moment on Frigate's clock, JPEG)] for the pictures that arrived in time, in time order. None when the camera was
+    turned off or made private on the way, or when that can't be told: then none of the pictures may be used."""
+    taken, lock, stop, private = [], threading.Lock(), threading.Event(), threading.Event()
+    cutoff = started + MAX_COLLECT - LAG - 0.2
 
     def one(offset):
         try:
             wait = started + offset - now()
             if wait > 0:
                 sleep(wait)
+            if stop.is_set() or now() >= cutoff:
+                return
+            if not may_look(camera):
+                private.set()
+                stop.set()
+            if stop.is_set() or now() >= cutoff:
+                return
             raw = sharp_frame(camera)
             with lock:
                 taken.append((now() + LAG, raw))
@@ -267,12 +384,13 @@ def take_pictures(camera, started, now, sleep):
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(max(0, started + MAX_COLLECT - LAG - 0.2 - now()))
+        thread.join(max(0, cutoff - now()))
+    stop.set()   # no picture is started after this
     with lock:
-        return sorted(taken, key=lambda item: item[0])
+        return None if private.is_set() else sorted(taken, key=lambda item: item[0])
 
 
-def collect_sharp(now=time.time, sleep=time.sleep):
+def collect_sharp(now=time.time, sleep=time.sleep, eid=None):
     """(sharp, look). sharp: sharp crops of the person in time order as base64 JPEGs, or None to use Frigate's own
     pictures. look: None, or when the person is small a list with one enlarged picture for the check (an empty list
     when there is no sharp one)."""
@@ -280,7 +398,7 @@ def collect_sharp(now=time.time, sleep=time.sleep):
     private = private_cameras()
     if private is None:
         return None, None
-    event = claim_event(started)
+    event = named_event(eid, started) if eid else claim_event(started)
     if event is None or event["camera"] in private:
         return None, None
     camera = event["camera"]
@@ -291,9 +409,8 @@ def collect_sharp(now=time.time, sleep=time.sleep):
     wait = min(taken[-1][0] + 0.2, started + MAX_COLLECT) - now()
     if wait > 0:
         sleep(wait)
-    event = json.loads(fetch(FRIGATE + "/api/events/" + event["id"], limit=2_000_000))
-    private = private_cameras()   # it may have been turned off in the meantime
-    if private is None or camera in private:
+    event = frigate("/api/events/" + event["id"])
+    if not may_look(camera):   # it may have been turned off in the meantime
         return None, None
     end, data = event.get("end_time"), event.get("data") or {}
     frames, look, heights = [], [], []
@@ -327,8 +444,18 @@ TIDY = [re.compile(p, re.I) for p in (
     r",? across (?:the|all|multiple|three|two)(?: \w+)? frames(?=[.,; ]|$)")]
 
 # An answer that names nobody means the pictures missed the person (for example behind a car).
-SOMEBODY = re.compile(r"\b(?:person|people|persons|someone|child|children|baby|toddler|m[ae]n|wom[ae]n|boys?|girls?)\b", re.I)
-NOBODY = re.compile(r"\bno (?:visible |one |other )?(?:person|people)\b|\b(?:person|people) (?:is|are) (?:not |no longer )", re.I)
+SOMEBODY = re.compile(
+    r"\b(?:persons?|people|someone|somebody|individuals?|humans?|adults?|child(?:ren)?|bab(?:y|ies)|toddlers?|"
+    r"m[ae]n|wom[ae]n|boys?|girls?|kids?|teens?|teenagers?|pedestrians?(?! crossing)|"
+    r"drivers?(?!['\u2019]s? (?:\w+ )?(?:doors?|side|seat|window))|couriers?|workers?|figures?|walkers?|runners?|joggers?|"
+    r"cyclists?|riders?|visitors?|customers?|delivery ?m[ae]n)\b", re.I)
+NOBODY = re.compile(
+    r"\b(?:no (?:clearly )?visible (?:persons?|people)|"
+    r"(?:no (?:persons?|people|one)|nobody)(?:(?: is| are)? (?:clearly )?(?:visible|present|seen|in sight|in view)"
+    r"| can be (?:clearly )?seen|(?: is| are)? in (?:the |this )?(?:picture|image|frame|scene|photo|view)|(?=[.,;!?]|$))|"
+    r"there (?:is not|isn['\u2019]t) (?:a |any )?person|there (?:are not|aren['\u2019]t) (?:any )?people|"
+    r"(?:persons?|people) (?:(?:is|are) (?:not|no longer)|isn['\u2019]t|aren['\u2019]t) (?:clearly )?(?:visible|seen|in view|in sight)"
+    r"|(?:cannot|can['\u2019]t) see (?:anyone|anybody|(?:a |any )?(?:persons?|people)))\b", re.I)
 
 
 def tidy(text):
@@ -342,7 +469,8 @@ def tidy(text):
 
 
 def shows_person(text):
-    return bool(SOMEBODY.search(text)) and not NOBODY.search(text)
+    # Part by part: "A person walks away. Nobody is visible in the last image." does describe somebody.
+    return any(SOMEBODY.search(part) and not NOBODY.search(part) for part in re.split(r"[.;!?]|,? but ", text, flags=re.I))
 
 
 # --- the vision model ------------------------------------------------------------------------------------------------
@@ -357,6 +485,13 @@ def post(url, body, headers, timeout):
     return json.loads(raw)
 
 
+def budget(deadline, most):
+    left = deadline - time.monotonic()
+    if left < 1:
+        raise TimeoutError("Out of time")
+    return min(most, left)
+
+
 def ask(images, prompt=SHARP_PROMPT, timeout=VISION_TIMEOUT):
     content = [{"type": "text", "text": prompt}] + [
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}} for image in images]
@@ -367,35 +502,36 @@ def ask(images, prompt=SHARP_PROMPT, timeout=VISION_TIMEOUT):
     text = result["choices"][0]["message"]["content"]
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Empty description")
-    return tidy(text)
+    # A model may repeat its sentence line after line.
+    return tidy(" ".join(dict.fromkeys(line.strip() for line in text.splitlines())))
 
 
-def nobody_there(images, look):
-    """True only when the model clearly says "no" to every picture. Any doubt, error or delay means False."""
+def nobody_there(images, look, deadline):
+    """True only when the model plainly says "no" to two different pictures. Any doubt, error or delay means False."""
     try:
         pictures = list(look)
         for image in images[:1] if look else images:   # the person may have stepped out of sight before the sharp one
-            with Image.open(io.BytesIO(base64.b64decode(image))) as source:
-                pictures.append(enlarge(source))
-        return bool(pictures) and all(
-            re.match(r"no\b", ask([picture], LOOK_PROMPT, LOOK_TIMEOUT), re.I) for picture in pictures)
+            pictures.append(enlarge(read_image(base64.b64decode(image))))
+        return len(set(pictures)) == 2 and all(
+            re.fullmatch(r"no\.", ask([picture], LOOK_PROMPT, budget(deadline, LOOK_TIMEOUT)), re.I) for picture in pictures)
     except Exception as error:
         log(check_skipped=type(error).__name__)
         return False
 
 
-def describe(images, sharp=None, look=None):
+def describe(images, sharp=None, look=None, deadline=None):
     """images: Frigate's own pictures. sharp: the sharp crops when there are any. look: see collect_sharp."""
     start = time.monotonic()
-    if look is not None and nobody_there(images, look):
+    deadline = deadline or start + TOTAL
+    if look is not None and nobody_there(images, look, deadline):
         text = UNCLEAR
     else:
         # Frigate's first picture always goes along: the person was certainly in it, and may be out of sight later.
-        text = ask(images[:1] + sharp if sharp else images)
+        text = ask(images[:1] + sharp if sharp else images, timeout=budget(deadline, VISION_TIMEOUT))
         if sharp and not shows_person(text):
-            text = ask(images)   # once more, with Frigate's own pictures
+            text = ask(images, timeout=budget(deadline, VISION_TIMEOUT))   # once more, with Frigate's own pictures
         if not shows_person(text):
-            text = UNCLEAR
+            text = UNCLEAR if NOBODY.search(text) else VAGUE
     STATS["described"] += 1
     log(described_in_seconds=round(time.monotonic() - start, 2), sharp_pictures=len(sharp or []),
         nobody_clear=text == UNCLEAR)
@@ -403,7 +539,27 @@ def describe(images, sharp=None, look=None):
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
 
 
+def keep_answer(eid, text):
+    now = time.monotonic()
+    with CLAIM_LOCK:
+        for old in [e for e, (at, _) in ANSWERS.items() if at < now - KEEP]:
+            del ANSWERS[old]
+        ANSWERS[eid] = (now, text)
+
+
 # --- the service Frigate talks to ------------------------------------------------------------------------------------
+
+def read_body(stream, size, deadline, connection):
+    """At most `size` bytes. A trickle of data does not renew the time limit."""
+    raw = bytearray()
+    while len(raw) < size:
+        connection.settimeout(min(10, budget(deadline, BODY_TIMEOUT)))
+        chunk = stream.read1(min(65536, size - len(raw)))
+        if not chunk:
+            break
+        raw += chunk
+    return bytes(raw)
+
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 10   # seconds for each read or write, so a silent caller can't hold a connection
@@ -439,9 +595,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"object": "list", "data": [{"id": VISION_MODEL, "object": "model", "owned_by": "local"}]})
         if self.path == "/health":
             return self.reply(200, {"status": "ready", "counts": dict(STATS)})
+        if self.path.startswith("/described/"):
+            with CLAIM_LOCK:
+                at, text = ANSWERS.get(self.path[11:], (0, None))
+            if text and time.monotonic() - at <= KEEP:
+                return self.reply(200, {"description": text})
         self.reply(404, {"error": "not-found"})
 
     def do_POST(self):
+        received = time.monotonic()
         if not self.allowed():
             return
         if self.path != "/v1/chat/completions":
@@ -452,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
         if not BUSY.acquire(blocking=False):
             return self.reply(503, {"error": "busy"})
         try:
-            self.describe_event()
+            self.describe_event(received)
         except Exception as error:
             STATS["failed"] += 1
             log(failed=type(error).__name__)
@@ -460,28 +622,35 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             BUSY.release()
 
-    def describe_event(self):
+    def describe_event(self, received):
         lengths = self.headers.get_all("Content-Length") or []
         if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
             return self.reply(400, {"error": "invalid-length"})
         length = int(lengths[0])
         if not 0 < length <= 8 * 1024 * 1024:
             return self.reply(413, {"error": "too-large"})
-        raw = self.rfile.read(length)
+        try:
+            raw = read_body(self.rfile, length, received + BODY_TIMEOUT, self.connection)
+        except (TimeoutError, socket.timeout):   # two different things before Python 3.10
+            return self.reply(408, {"error": "too-slow"})
+        self.connection.settimeout(self.timeout)
         if len(raw) != length:
             return self.reply(400, {"error": "incomplete-body"})
         try:
-            images = prepare(json.loads(raw))
+            eid, images = prepare(json.loads(raw))
         except Exception:
             return self.reply(400, {"error": "invalid-description-request"})
         sharp = look = None
-        if PICTURES:
+        if PICTURES and (eid or not repeated(raw)):
             try:
-                sharp, look = collect_sharp()
+                sharp, look = collect_sharp(eid=eid)
             except Exception as error:
                 log(sharp_pictures_skipped=type(error).__name__)
         STATS["sharp" if sharp else "frigate_pictures"] += 1
-        self.reply(200, describe(images, sharp, look))
+        answer = describe(images, sharp, look, received + TOTAL)
+        if eid:
+            keep_answer(eid, answer["choices"][0]["message"]["content"])
+        self.reply(200, answer)
 
 
 def check_settings():

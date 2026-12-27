@@ -12,6 +12,9 @@ EnvironmentFile=/etc/twoknock/settings.env
 LoadCredential=pushover_token:/etc/twoknock/secrets/pushover_token
 LoadCredential=pushover_user:/etc/twoknock/secrets/pushover_user
 Environment=PUSHOVER_TOKEN_FILE=%d/pushover_token PUSHOVER_USER_FILE=%d/pushover_user
+# Only when describe.py has a key:
+#LoadCredential=describe_key:/etc/twoknock/secrets/describe_key
+#Environment=DESCRIBE_KEY_FILE=%d/describe_key
 StateDirectory=twoknock
 Restart=always
 RestartSec=10

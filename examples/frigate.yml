@@ -1,5 +1,6 @@
 # The parts of Frigate's config that matter for describe.py. Merge them into your own config by hand.
 # Checked against the documentation of Frigate 0.18.4. Other versions may use other names.
+# Your config needs its "version:" line, which Frigate writes itself when it starts. Merge these in after that.
 genai:
   twoknock:
     provider: openai
@@ -14,9 +15,16 @@ objects:
     enabled: true
     objects:
       - person
+    prompt: "twoknock event {id}"          # tells describe.py which event it is; Frigate fills in {id}
     send_triggers:
       tracked_object_end: false            # a request after the end is too late for sharp pictures
       after_significant_updates: 4         # ask early, while the person is still there
+
+# Without recording Frigate makes no alerts, and does not ask for early descriptions.
+record:
+  enabled: true
+snapshots:
+  enabled: true
 
 # Review summaries use the same "descriptions" role, and describe.py refuses them. Leave them off.
 review:

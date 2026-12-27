@@ -48,7 +48,7 @@ Other projects send Frigate alerts to phones too, some with AI text, for example
 
 ## What you need
 
-- Frigate. This was used with version **0.18.4** only. Snapshots must be on, and people must count as *alerts* in Frigate's review settings.
+- Frigate. This was used with version **0.18.4** only. Recording and snapshots must be on (without recording Frigate makes no alerts), and people must count as *alerts* in Frigate's review settings.
 - Python 3.9 or newer (tested with 3.14 on Linux only).
 - A Pushover account, its phone app, and an application token from their site.
 - For the AI part: Pillow, and a server with a vision model that speaks the OpenAI chat format (`/v1/chat/completions` with pictures). Many local model servers do.
@@ -82,12 +82,15 @@ To keep it running, see `examples/twoknock-alerts.service`. It runs as its own u
 
 Good to know:
 
-- **Ask early.** `after_significant_updates` makes Frigate ask while the person is still there. A smaller number asks sooner, with less to see. If Frigate asks more than 10 seconds after the event started, only Frigate's own small pictures are used.
+- **Ask early.** `after_significant_updates` makes Frigate ask while the person is still there. A smaller number asks sooner, with less to see. If Frigate asks more than 30 seconds after the event started, only Frigate's own small pictures are used.
+- **Keep the `prompt` line.** It tells `describe.py` which event Frigate is asking about. Without it, the event is guessed from the time, and when two events could be meant only Frigate's own small pictures are used.
+- **Early texts can disappear in Frigate.** When a description arrives while the person is still moving, Frigate's next update of that event writes over it. So `alerts.py` also asks `describe.py` for it directly. That needs the `prompt` line too. In Frigate itself the text may be missing.
 - **Frigate in Docker.** Inside a container, `127.0.0.1` is the container itself. Either give Frigate host networking, or let `describe.py` listen on an address the container can reach. That needs `DESCRIBE_HOST` and `DESCRIBE_KEY`, and a firewall rule that lets only Frigate in is wise.
 - **Stream names.** Sharp pictures come from the go2rtc stream with the same name as the camera. If yours differ, set `GO2RTC_STREAMS`.
 - **Leave Frigate's review summaries off** when `describe.py` is its description provider. They use the same provider role, and `describe.py` refuses them.
-- Frigate's own prompt is not used. The prompt is in `describe.py`. It is English, and so are the checks on the answer, so descriptions in another language need code changes.
+- The rest of Frigate's prompt is not used. The prompt is in `describe.py`. It is English, and so are the checks on the answer, so descriptions in another language need code changes.
 - If the model fails, `describe.py` gives Frigate an error instead of a made-up text, and the loud plain alert goes out.
+- One description never takes longer than 110 seconds in total, because Frigate itself stops waiting after 120.
 
 ## All settings
 
@@ -108,6 +111,7 @@ Settings are environment variables. `1` means on and `0` means off. A wrong valu
 | `PUSHOVER_USER` or `PUSHOVER_USER_FILE` | needed | Your Pushover user key, or a file that holds it. |
 | `ALERT_AI` | `0` | `1`: quiet notice first, loud description after it. `0`: one loud alert. |
 | `ALERT_AI_WAIT_SECONDS` | `90` | How long to wait for the description before the loud plain alert (10 to 1200). |
+| `ALERT_DESCRIBE_URL` | `http://127.0.0.1:11436` | Where `alerts.py` finds `describe.py` (with your `DESCRIBE_PORT`). Set it to nothing if something else writes the descriptions. |
 | `ALERT_TIME_ZONE` | `UTC` | For the time in alerts and for quiet hours, such as `Europe/London`. |
 | `ALERT_TIME_FORMAT` | `%H:%M` | How the time looks. `%I:%M %p` gives 09:30 PM. |
 | `ALERT_LABELS` | `person` | Frigate labels that alert, with commas. The AI part only describes people. |
@@ -116,7 +120,7 @@ Settings are environment variables. `1` means on and `0` means off. A wrong valu
 | `ALERT_MUTED_CAMERAS` | none | Cameras that never alert, with commas. |
 | `ALERT_REQUIRE_ZONE` | `0` | `1`: a camera that has zones in Frigate only alerts when the person was in one of them. |
 | `CAMERA_OFFLINE_SECONDS` | `180` | Say so when a camera sends no video for this long. `0`: never. |
-| `ALERT_POLL_SECONDS` | `3` | How often to ask Frigate for news. |
+| `ALERT_POLL_SECONDS` | `1` | How often to ask Frigate for news. |
 | `ALERT_LINK_URL` | none | A link that opens from the alert. |
 | `ALERT_LINK_TITLE` | `Open Frigate` | The text of that link. |
 | `ALERT_TITLE`, `ALERT_TEXT` | `{what} at {camera}`, `{time}{names}` | Words of the plain alert. |
@@ -135,7 +139,7 @@ The record of sent alerts is kept in the folder `state`, or in systemd's own fol
 | `VISION_URL` | needed | Your model server, up to and including `/v1`. |
 | `VISION_MODEL` | needed | The model's name on that server. |
 | `VISION_KEY` or `VISION_KEY_FILE` | none | The key for that server, if it wants one. |
-| `VISION_TIMEOUT_SECONDS` | `35` | Time limit for one question. One event can take more than one question. |
+| `VISION_TIMEOUT_SECONDS` | `35` | Time limit for one question (5 to 110). One event can take more than one question. |
 | `VISION_EXTRA_BODY` | `{}` | Extra fields for the request, as JSON. Useful to turn off a model's thinking, or to change `max_tokens`. |
 | `GO2RTC_URL` | `http://127.0.0.1:1984` | Where the full-size pictures come from. |
 | `GO2RTC_STREAMS` | none | `camera:stream` pairs with commas, for streams with another name than the camera. |
@@ -144,7 +148,7 @@ The record of sent alerts is kept in the folder `state`, or in systemd's own fol
 | `CAMERA_HORIZONS` | none | `camera:height` pairs with commas; see below. |
 | `DESCRIBE_HOST` | `127.0.0.1` | Address to listen on. Anything but this machine needs `DESCRIBE_KEY`. |
 | `DESCRIBE_PORT` | `11436` | Port to listen on. |
-| `DESCRIBE_KEY` or `DESCRIBE_KEY_FILE` | none | Key that Frigate must send, at least 24 characters. |
+| `DESCRIBE_KEY` or `DESCRIBE_KEY_FILE` | none | Key that Frigate and `alerts.py` must send, at least 24 characters. |
 
 **Camera horizons.** On a camera that looks along a path, people get smaller as they walk away. The horizon is the height in the picture where the feet of someone very far away would be: `0` is the top, `1` the bottom. With `driveway:0.12` the cutout shrinks and grows with the person. Without it the cutout keeps one size, which is fine for most cameras.
 
@@ -158,7 +162,9 @@ If you have a dashboard or script of your own, you can also offer a small feed a
 {"paused_until": 0, "muted": ["garage"], "privacy": ["porch"]}
 ```
 
-`paused_until` is a Unix time in seconds; no alerts go out before it. `muted` cameras send no alerts. `privacy` cameras send no alerts, and no sharp pictures are taken from them for the AI. The feed is asked without a password, so keep it on the same machine.
+`paused_until` is a Unix time in seconds; no alerts go out before it. `muted` cameras send no alerts. `privacy` cameras send no alerts, and no sharp pictures are taken from them for the AI. That is checked before every sharp picture. If it changes on the way, the ones already taken are not used. The feed is asked without a password, so keep it on the same machine.
+
+When a pause or mute ends, a visit that ended less than 5 minutes ago still sends its alert. A visit during privacy is never sent, also not afterwards.
 
 When the feed is set but **can't be reached**, the program is careful:
 
@@ -170,7 +176,7 @@ So a broken feed can cost you alerts. Leave it off if you don't need it.
 
 ## Keeping it safe
 
-- Keys come from environment variables or files, and are never logged. Alert texts and descriptions are not logged either. Camera names and times are.
+- Keys come from environment variables or files, and are never logged. Alert texts and descriptions are not logged either. `describe.py` keeps its descriptions in memory for an hour. Camera names and times are.
 - `describe.py` listens on your own machine only. It won't start on another address without a key.
 - It refuses to send pictures over plain `http://` to a public internet address, and warns for other addresses outside this machine. It does not follow redirects, so a model server can't pass your pictures or key on that way.
 - It takes only pictures sent inside the request. It never fetches a picture from an address in a request.
@@ -187,8 +193,9 @@ They need Pillow. They use made-up pictures and fake servers on `127.0.0.1`, and
 
 ## What has not been tested
 
-This is a cleaned-up copy of alerts that run in one home. The tests pass, but this copy has not been run against a real Frigate, Pushover or model. Not tested at all:
+This is a cleaned-up copy of alerts that run in one home. The tests pass, and it was run with a real Frigate 0.18.4 that watched a stock video of people walking. Pushover and the AI model were stand-ins in that run. Not tested at all:
 
+- this copy with the real Pushover service, a real vision model or a real camera
 - other Frigate versions than 0.18.4, and other cameras and layouts
 - Windows, macOS, other Python versions than 3.14, and running it inside Docker
 - how well descriptions work with other models, at night, or for labels other than `person`

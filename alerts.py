@@ -30,13 +30,16 @@ TOKEN = common.secret("PUSHOVER_TOKEN")
 USER = common.secret("PUSHOVER_USER")
 LABELS = common.names("ALERT_LABELS", "person")
 COOLDOWN = common.number("ALERT_COOLDOWN_SECONDS", 120, 0, 86400)
-POLL = common.number("ALERT_POLL_SECONDS", 3, 1, 60, float)
+POLL = common.number("ALERT_POLL_SECONDS", 1, 1, 60, float)
 OFFLINE_AFTER = common.number("CAMERA_OFFLINE_SECONDS", 180, 0, 86400)   # 0: no offline messages
 MUTED = common.names("ALERT_MUTED_CAMERAS")
 REQUIRE_ZONE = common.switch("ALERT_REQUIRE_ZONE")
 AI = common.switch("ALERT_AI")
 AI_WAIT = common.number("ALERT_AI_WAIT_SECONDS", 90, 10, 1200)
 CONTROL_URL = common.address("ALERT_CONTROL_URL")
+# describe.py on this machine. Set it to nothing when the descriptions come from somewhere else.
+DESCRIBE_URL = common.address("ALERT_DESCRIBE_URL", f"http://127.0.0.1:{common.number('DESCRIBE_PORT', 11436, 1, 65535)}")
+DESCRIBE_KEY = common.secret("DESCRIBE_KEY") if AI and DESCRIBE_URL else ""
 # Not checked: the link is only passed on to the phone, so app links such as myapp:// are fine too.
 LINK, LINK_TITLE = common.text("ALERT_LINK_URL"), common.text("ALERT_LINK_TITLE", "Open Frigate")
 TIME_FORMAT = common.text("ALERT_TIME_FORMAT", "%H:%M")
@@ -62,6 +65,7 @@ for _name, _words in WORDING.items():
 WINDOW = 900          # look back this far for reviews (ongoing reviews are always returned)
 FRESH = 300           # don't alert on a review that ended longer ago than this
 SNAPSHOT_BUDGET = 12  # seconds to wait for a snapshot; every other alert waits behind it
+ZONES_EVERY = 5       # seconds between readings of the zones; they rarely change
 PASS_BUDGET = 20      # follow-ups never hold up new alerts longer than about this
 FOLLOWUP_TTL = 1800   # a quiet notice still owes its loud one; keep trying this long (Frigate or Pushover outage)
 CONTROL_GRACE = 60    # wait this long for the feed, then go by its last known settings
@@ -91,7 +95,9 @@ def log(msg):
 
 
 def get(path, timeout=10, raw=False):
-    with urllib.request.urlopen(FRIGATE + path, timeout=timeout) as r:
+    # Frigate's web server repeats an earlier answer for some seconds, unless it is asked not to.
+    req = urllib.request.Request(FRIGATE + path, headers={"X-Cache-Bypass": "1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
     return data if raw else json.loads(data)
 
@@ -384,7 +390,12 @@ def process(items, state, retry_at, configured):
     changed, by_camera = False, {}
     for item in items:
         rid = item.get("id")
-        if not rid or rid in handled or not matching(item):
+        if not rid or rid in handled:
+            continue
+        if item.get("camera") in CONTROL["privacy"]:  # never sent, also not after privacy ends
+            handled[rid], changed = now, True
+            continue
+        if not matching(item):
             continue
         end = item.get("end_time")
         if end is not None and end < now - FRESH:
@@ -459,6 +470,28 @@ def send_followup(item, description):
     return result
 
 
+KEY_REFUSED = []   # so that the log says it only once
+
+
+def described(eid):
+    """The text from describe.py itself. Frigate loses a text that arrives while the person is still moving: its next
+    update of the event writes over it."""
+    if not DESCRIBE_URL:
+        return None
+    req = urllib.request.Request(DESCRIBE_URL + "/described/" + eid,
+                                 headers={"Authorization": "Bearer " + DESCRIBE_KEY} if DESCRIBE_KEY else {})
+    try:
+        with urllib.request.urlopen(req, timeout=1) as r:
+            return json.loads(r.read(65536)).get("description")
+    except urllib.error.HTTPError as e:
+        if e.code == 401 and not KEY_REFUSED:
+            KEY_REFUSED.append(1)
+            log("describe.py wants its key: set DESCRIBE_KEY for alerts.py too")
+    except Exception:
+        pass   # not running
+    return None
+
+
 def find_description(item, budget):
     """Look for the AI text on the pending events. Returns (text or None, lookups left)."""
     ids = item["events"]
@@ -475,7 +508,7 @@ def find_description(item, budget):
         if event.get("camera") != item["camera"] or event.get("label") not in LABELS:
             continue
         item["image_event"] = eid
-        value = (event.get("data") or {}).get("description")
+        value = (event.get("data") or {}).get("description") or described(eid)
         if isinstance(value, str) and value.strip():
             item["description"] = " ".join(value.split())[:600]
             return item["description"], budget
@@ -525,7 +558,7 @@ def process_pending(rid, item, state, configured, budget):
         # At the deadline, always look one last time before falling back.
         description, left = find_description(item, len(item["events"]) if due else budget)
         budget = budget if due else left
-    item["next_check"] = now + 3
+    item["next_check"] = now  # look again in the next round
     if not description and not due:
         return True, budget
     if description:
@@ -578,7 +611,7 @@ def check_cameras(state):
 
 def run():
     state, retry_at, cam_state = load_state(), {}, {}
-    next_cam_check, zones = 0, None if REQUIRE_ZONE else {}
+    next_cam_check, zones, zones_at = 0, None if REQUIRE_ZONE else {}, 0
     load_control()
     log(f"started: AI follow-up {'on' if AI else 'off'}, pause/mute feed {'on' if CONTROL_URL else 'off'}, "
         f"cooldown {COOLDOWN}s")
@@ -587,9 +620,9 @@ def run():
         try:
             since = time.time() - WINDOW
             items = get(f"/api/review?severity=alert&after={since:.0f}&limit=500")
-            if REQUIRE_ZONE and (items or state["pending"]):
+            if REQUIRE_ZONE and (items or state["pending"]) and (zones is None or time.monotonic() - zones_at >= ZONES_EVERY):
                 try:
-                    zones = alert_zones()
+                    zones, zones_at = alert_zones(), time.monotonic()
                 except Exception:
                     if zones is None:  # never read since the start: can't tell which zones count yet
                         raise

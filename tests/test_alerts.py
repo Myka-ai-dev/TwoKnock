@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 FEED = "http://feed.invalid/alert-control"
-BASE = {"PUSHOVER_TOKEN": "test", "PUSHOVER_USER": "test", "ALERT_AI": "1", "ALERT_CONTROL_URL": FEED,
+BASE = {"PUSHOVER_TOKEN": "test", "PUSHOVER_USER": "test", "ALERT_AI": "1", "ALERT_CONTROL_URL": FEED, "ALERT_DESCRIBE_URL": "",
         "ALERT_REQUIRE_ZONE": "1", "PATH": os.environ.get("PATH", "")}
 
 
@@ -134,9 +134,18 @@ class TwoSteps(unittest.TestCase):
         self.assertEqual(len(s), 2); self.assertLess(s[0][1], 0); self.assertEqual(s[1][1:], (0, True))
         self.assertIn("A person walks.", w.shown[1][1])
 
+    def test_a_text_that_frigate_lost_comes_from_describe(self):
+        w = World(); w.item("a"); w.n.described = lambda eid: "A person walks." if eid == "1.0-a" and w.s() > 10 else None; s = w.run(400)
+        self.assertEqual([x[2] for x in s], [False, True]); self.assertLess(s[1][0], 15); self.assertIn("A person walks.", w.shown[1][1])
+
     def test_ai_late_gives_a_loud_plain_alert(self):
         w = World(); w.item("a"); s = w.run(400)
         self.assertEqual(len(s), 2); self.assertEqual(s[1][1:], (0, False)); self.assertTrue(85 <= s[1][0] <= 110, s)
+
+    def test_the_text_is_noticed_within_a_second_or_two(self):
+        for zone in ("0", "1"):
+            w = World(ALERT_REQUIRE_ZONE=zone); w.item("a"); w.text = lambda s, e: "A person walks." if s >= 10 else None
+            self.assertLessEqual(w.run(60)[1][0], 11, zone)
 
     def test_the_wait_is_a_setting(self):
         w = World(ALERT_AI_WAIT_SECONDS="30"); w.item("a"); s = w.run(400)
@@ -197,6 +206,11 @@ class Trouble(unittest.TestCase):
 
     def test_not_in_a_zone(self):
         w = World(); w.zones = {"driveway": ["path"]}; w.event_zones = ["street"]; w.item("a"); self.assertEqual(w.run(900), [])
+
+    def test_zones_are_not_read_every_round(self):
+        w = World(); w.zones = {"driveway": ["path"]}; w.item("a"); reads, real = [], w.n.alert_zones
+        w.n.alert_zones = lambda: (reads.append(w.s()), real())[1]
+        w.run(60); self.assertGreaterEqual(len(reads), 5); self.assertLessEqual(len(reads), 13)
 
     def test_zones_do_not_matter_by_default(self):
         w = World(ALERT_REQUIRE_ZONE="0"); w.zones = {"driveway": ["path"]}; w.event_zones = []; w.item("a")
@@ -313,6 +327,17 @@ class Feed(unittest.TestCase):
 
     def test_camera_off_though_the_feed_never_said_so(self):
         w = World(); w.off = ["driveway"]; w.item("a"); self.assertEqual(w.run(600), [])
+
+    def test_a_visit_during_privacy_is_never_sent_later(self):
+        w = World(); w.control["privacy"] = ["driveway"]
+        def change():
+            if w.s() > 60: w.control["privacy"] = []
+        self.when(w, change); w.item("a", 20, 30); w.item("b", 200); s = w.run(600)
+        self.assertEqual(len(s), 2); self.assertGreaterEqual(s[0][0], 200)
+
+    def test_a_visit_during_a_pause_is_sent_when_it_ends(self):
+        w = World(); w.control["paused_until"] = w.T0 + 60; w.item("a", 20, 30); s = w.run(400)
+        self.assertEqual(len(s), 2); self.assertGreaterEqual(s[0][0], 60)
 
     def test_privacy_really_lifted(self):
         w = World(); w.control["privacy"] = ["driveway"]

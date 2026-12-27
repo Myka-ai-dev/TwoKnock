@@ -1,11 +1,14 @@
 """Both programs run for real, as separate processes, against fake Frigate, camera, vision and Pushover servers on
 127.0.0.1. Nothing leaves this machine. Run from the main folder: python3 -B -m unittest discover -s tests -v"""
 import base64
+import importlib.util
 import io
 import json
 import os
 import signal
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -16,6 +19,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -28,9 +32,10 @@ def picture(w, h):
 
 
 class Fakes:
-    """One server that plays Frigate, go2rtc, the vision model and Pushover."""
+    """One server that plays Frigate, go2rtc, the vision model and Pushover. Like Frigate's own web server it repeats an
+    answer for 5 seconds, unless the request asks it not to."""
     def __init__(self):
-        fakes, self.pushes, self.questions = self, [], []
+        fakes, self.pushes, self.questions, self.kept = self, [], [], {}
         self.text, self.status, self.redirect, self.start = None, 200, None, time.time()
 
         class Handler(BaseHTTPRequestHandler):
@@ -42,6 +47,15 @@ class Fakes:
                 self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
 
             def do_GET(self):
+                if self.path.startswith("/api/") and "jp" not in self.path and not self.headers.get("X-Cache-Bypass"):
+                    at, raw = fakes.kept.get(self.path, (0, None))
+                    if time.time() - at < 5: return self.out(raw)
+                    real = self.out
+                    def keep(body, status=200): fakes.kept[self.path] = (time.time(), body); real(body, status)
+                    self.out = keep
+                self.answer()
+
+            def answer(self):
                 if self.path == "/elsewhere": fakes.questions.append(("elsewhere", self.headers.get("Authorization"))); return self.out({})
                 event = {"id": f"{fakes.start:.1f}-abc", "camera": "driveway", "label": "person", "start_time": fakes.start, "end_time": None,
                          "zones": [], "data": {"description": fakes.text, "box": [0.4, 0.3, 0.1, 0.4], "snapshot_frame_time": fakes.start, "path_data": []}}
@@ -80,6 +94,48 @@ def wait(until, seconds=15):
     return False
 
 
+def load_describe():
+    settings = {"PATH": os.environ.get("PATH", ""), "VISION_URL": "http://127.0.0.1:9/v1", "VISION_MODEL": "test-model"}
+    with mock.patch.dict(os.environ, settings, clear=True), mock.patch.object(sys, "path", [str(ROOT), *sys.path]):
+        spec = importlib.util.spec_from_file_location("describe_loopback", ROOT / "describe.py")
+        d = importlib.util.module_from_spec(spec); spec.loader.exec_module(d)
+    d.log = lambda **k: None
+    return d
+
+
+class SlowServer(unittest.TestCase):
+    """A server that sends a little now and then must not stretch a time limit, with and without encryption."""
+    def trickle(self, start, context=None):
+        listener = socket.create_server(("127.0.0.1", 0)); self.addCleanup(listener.close); done = threading.Event(); self.addCleanup(done.set)
+        def serve():
+            try:
+                s = listener.accept()[0]
+                with (context.wrap_socket(s, server_side=True) if context else s) as s:
+                    s.recv(65536); s.sendall(start)
+                    while not done.wait(0.2): s.sendall(b"a")
+            except OSError: pass
+        threading.Thread(target=serve, daemon=True).start(); return listener.getsockname()[1]
+
+    def check(self, scheme, context=None, d=None):
+        d = d or load_describe()
+        for start in (b"HTTP/1.1 200 OK\r\nX-Slow: ", b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"):   # slow headers, slow body
+            port, since = self.trickle(start, context), time.time()
+            with self.assertRaises(OSError): d.fetch(f"{scheme}://127.0.0.1:{port}/", timeout=1)
+            self.assertLess(time.time() - since, 2)
+
+    def test_plain(self): self.check("http")
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl for a throwaway certificate")
+    def test_encrypted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert, key = Path(tmp, "cert"), Path(tmp, "key")
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test", "-addext",
+                            "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert], check=True, capture_output=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(cert, key); d = load_describe()
+            with self.assertRaises(OSError): d.fetch(f"https://127.0.0.1:{self.trickle(b'', context)}/", timeout=1)   # not trusted
+            d.TLS.load_verify_locations(cert); self.check("https", context, d)
+
+
 class Real(unittest.TestCase):
     def setUp(self):
         self.fakes = Fakes(); self.addCleanup(self.fakes.close)
@@ -108,10 +164,10 @@ class Real(unittest.TestCase):
             except OSError: return p.poll() is not None
         self.assertTrue(wait(up)); return p
 
-    def call(self, path="/v1/chat/completions", body=None, key=None, kind="application/json"):
+    def call(self, path="/v1/chat/completions", body=None, key=None, kind="application/json", prompt="x"):
         if body is None and path.endswith("completions"):
             url = "data:image/jpeg;base64," + base64.b64encode(picture(300, 300)).decode()
-            body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "image_url", "image_url": {"url": url}}]}]}
+            body = {"messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]}
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode() if body is not None else None,
                                      headers={"Content-Type": kind, **({"Authorization": "Bearer " + key} if key else {})})
         try:
@@ -127,6 +183,23 @@ class Real(unittest.TestCase):
         self.assertIn(b"A person walks.", second); self.assertIn(b"image/jpeg", second)
         for hidden in ("test-token", "test-user", "A person walks"): self.assertNotIn(hidden, self.output)
 
+    def test_an_old_repeated_answer_does_not_delay_the_text(self):
+        self.alerts(ALERT_AI="1"); self.assertTrue(wait(lambda: len(self.fakes.pushes) == 1)); time.sleep(1.5)
+        self.fakes.text, since = "A person walks.", time.time()
+        self.assertTrue(wait(lambda: len(self.fakes.pushes) == 2)); self.assertLess(time.time() - since, 2.5)
+
+    def test_a_text_that_frigate_lost_still_arrives(self):
+        key = "k" * 30; self.describer(DESCRIBE_KEY=key); eid = f"{self.fakes.start:.1f}-abc"
+        self.assertEqual(self.call("/described/" + eid, key=key)[0], 404)
+        self.alerts(ALERT_AI="1", DESCRIBE_PORT=str(self.port), DESCRIBE_KEY=key); self.assertTrue(wait(lambda: len(self.fakes.pushes) == 1))
+        self.assertEqual(self.call(key=key, prompt="twoknock event " + eid)[0], 200)   # the fake Frigate never shows the text
+        self.assertTrue(wait(lambda: len(self.fakes.pushes) == 2)); self.assertIn(b"A person walks.", self.fakes.pushes[1])
+        self.assertEqual(self.call("/described/" + eid)[0], 401)
+
+    def test_a_missing_key_is_logged_once(self):
+        self.describer(DESCRIBE_KEY="k" * 30); self.alerts(ALERT_AI="1", DESCRIBE_PORT=str(self.port)); self.assertTrue(wait(lambda: self.fakes.pushes))
+        time.sleep(3.5); self.stop(); self.assertEqual(self.output.count("wants its key"), 1)
+
     def test_ai_off(self):
         self.alerts(ALERT_AI="0"); self.assertTrue(wait(lambda: self.fakes.pushes)); time.sleep(2.5)
         self.assertEqual(len(self.fakes.pushes), 1); self.assertIn(b'name="priority"\r\n\r\n0\r\n', self.fakes.pushes[0])
@@ -141,6 +214,23 @@ class Real(unittest.TestCase):
         self.assertEqual((key, question["model"], len(question["messages"][0]["content"])), ("Bearer vision-test-key", "test-model", 3))
         self.assertEqual(self.call("/health")[1]["counts"]["sharp"], 1); self.stop()
         for hidden in ("vision-test-key", "A person walks"): self.assertNotIn(hidden, self.output)
+
+    def test_a_repeated_request_gets_no_other_events_pictures(self):
+        self.describer(); self.assertEqual(self.call()[0], 200); self.fakes.start += 1   # Frigate now reports another event
+        self.assertEqual(self.call()[0], 200); counts = self.call("/health")[1]["counts"]
+        self.assertEqual((counts["sharp"], counts["frigate_pictures"]), (1, 1))
+
+    def test_an_unfinished_request_is_dropped(self):
+        d = load_describe(); d.BODY_TIMEOUT = 2.5; server = d.make_server("127.0.0.1", 0); self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start(); self.addCleanup(server.shutdown); start = time.time()
+        with socket.create_connection(server.server_address, 10) as s:
+            s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n")
+            s.settimeout(0.3); got = b""
+            while not got and time.time() - start < 8:   # a trickle that never ends
+                s.sendall(b" ")
+                try: got = s.recv(100)
+                except TimeoutError: pass
+        self.assertIn(b" 408 ", got); self.assertLess(time.time() - start, 4)
 
     def test_vision_server_failing_gives_an_error_not_a_text(self):
         self.describer(); self.fakes.status = 500; self.assertEqual(self.call()[0], 502)

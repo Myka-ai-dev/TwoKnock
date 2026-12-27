@@ -94,25 +94,28 @@ class Box(unittest.TestCase):
 
 class Collect(unittest.TestCase):
     def setUp(self):
-        b.CLAIMED.clear(); self.clock = Clock(); self.private = [set(), set()]; self.bad = self.calls = 0
+        b.CLAIMED.clear(); self.clock = Clock(); self.private = [set()]; self.bad = self.calls = 0
         self.event = {"id": "999.5-abc", "camera": "driveway", "start_time": 999.5, "end_time": None,
                       "data": dict(DATA, snapshot_frame_time=1001, path_data=[[[0.45, 0.8], 1001], [[0.6, 0.8], 1005]])}
         self.live = [self.event]
 
-    def run_it(self, d=b):
+    def run_it(self, d=b, eid=None):
         def frame(camera):
             self.calls += 1; n = self.calls; self.clock.sleep(1.3)
             if n <= self.bad: raise OSError("no picture")
             return jpg()
+        def private():
+            return self.private.pop(0) if len(self.private) > 1 else self.private[0]   # the last one stays
         def fetch(url, timeout=2, limit=0):
+            url = getattr(url, "full_url", url)
             if "in_progress" in url: return json.dumps(self.live).encode()
             if "/api/events/" in url:
                 if self.event is None: raise OSError("gone")
                 return json.dumps(self.event).encode()
             raise AssertionError(url)
         with mock.patch.object(d, "sharp_frame", frame), mock.patch.object(d, "fetch", fetch), \
-             mock.patch.object(d, "private_cameras", lambda: self.private.pop(0)):
-            out, self.look = d.collect_sharp(self.clock.now, self.clock.sleep); return out
+             mock.patch.object(d, "private_cameras", private):
+            out, self.look = d.collect_sharp(self.clock.now, self.clock.sleep, eid); return out
 
     def test_three_sharp_pictures(self):
         out = self.run_it(); self.assertEqual([size(x) for x in out], [(448, 448)] * 3); self.assertLessEqual(self.clock.t, 1006.01)
@@ -135,10 +138,46 @@ class Collect(unittest.TestCase):
     def test_very_short_event(self): self.event["end_time"] = 1000.9; self.assertIsNone(self.run_it())
 
     def test_private_or_unsure(self):
-        for states in ([None], [{"driveway"}], [set(), None], [set(), {"driveway"}]):
+        for states in ([None], [{"driveway"}], [set()] * 4 + [None], [set()] * 4 + [{"driveway"}]):
             b.CLAIMED.clear(); self.private = list(states); self.assertIsNone(self.run_it(), states)
 
     def test_private_before_the_start_takes_no_picture(self): self.private = [{"driveway"}]; self.run_it(); self.assertEqual(self.calls, 0)
+
+    def test_frigate_is_asked_for_fresh_answers(self):
+        with mock.patch.object(b, "fetch", return_value=b"{}") as fetch: b.frigate("/api/config")
+        self.assertEqual(fetch.call_args[0][0].headers, {"X-cache-bypass": "1"})
+
+    def test_the_camera_is_checked_before_every_picture(self):
+        for state in (None, {"driveway"}):
+            for before in (1, 2, 3):   # the check before picture 1, 2 or 3 says no, and the next one says yes again
+                b.CLAIMED.clear(); self.calls = 0; self.private = [set()] * before + [state, set()]
+                self.assertIsNone(self.run_it(), (state, before)); self.assertLess(self.calls, 3); self.assertIsNone(self.look)
+
+    def test_no_picture_is_started_after_the_limit(self):
+        self.private = [set()]; clock = self.clock
+        def slow_check(camera): clock.sleep(9); return True
+        with mock.patch.object(b, "may_look", slow_check): self.run_it()
+        self.assertEqual(self.calls, 0)
+
+    def test_a_late_request_still_finds_its_event(self):
+        for age, want in ((5, 3), (25, 3), (35, None)):
+            self.setUp(); self.event["start_time"] = 1000 - age; out = self.run_it(); self.assertEqual(out and len(out), want, age)
+
+    def test_a_late_request_with_a_newer_event_is_unsure(self):
+        self.live = [dict(self.event, start_time=975), dict(self.event, id="999.6-abd")]
+        self.assertIsNone(self.run_it()); self.assertEqual(self.calls, 0)
+
+    def test_a_named_event_needs_no_guessing(self):
+        self.live = [self.event, dict(self.event, id="999.6-abd")]; self.assertEqual(len(self.run_it(eid="999.5-abc")), 3)
+        self.setUp(); self.event["start_time"] = 900; self.assertEqual(len(self.run_it(eid="999.5-abc")), 3)
+        self.setUp(); self.event["end_time"] = 999.9; self.assertIsNone(self.run_it(eid="999.5-abc")); self.assertEqual(self.calls, 0)
+        self.setUp(); self.private = [{"driveway"}]; self.assertIsNone(self.run_it(eid="999.5-abc")); self.assertEqual(self.calls, 0)
+
+    def test_a_repeated_request_is_recognised(self):
+        b.RECENT.clear(); self.assertEqual([b.repeated(x) for x in (b"one", b"two", b"one", b"one")], [False, False, True, True])
+        later = time.monotonic() + b.RETRY_AGE + 1
+        with mock.patch.object(b.time, "monotonic", lambda: later): self.assertFalse(b.repeated(b"one"))
+        self.assertEqual(len(b.RECENT), 1)
 
     def test_two_events_is_unsure(self):
         self.live = [self.event, dict(self.event, id="999.6-abd")]; self.assertIsNone(self.run_it()); self.assertEqual(self.calls, 0)
@@ -151,13 +190,15 @@ class Collect(unittest.TestCase):
 
     def test_really_slow_pictures_never_pass_the_limit(self):
         def slow(camera): time.sleep(1.0); return jpg()
-        with mock.patch.object(b, "sharp_frame", slow), mock.patch.object(b, "MAX_COLLECT", 1.2), mock.patch.object(b, "CAPTURE_AT", (0, .1, .2)):
+        with mock.patch.object(b, "sharp_frame", slow), mock.patch.object(b, "MAX_COLLECT", 1.2), mock.patch.object(b, "CAPTURE_AT", (0, .1, .2)), \
+             mock.patch.object(b, "may_look", lambda c: True):
             t = time.monotonic(); b.take_pictures("x", time.time(), time.time, time.sleep); self.assertLess(time.monotonic() - t, 0.9)
 
     def test_who_is_private(self):
         config, feed = {"cameras": {"driveway": {"enabled": True}, "porch": {"enabled": False}}}, {"paused_until": 0, "muted": [], "privacy": ["driveway"]}
         def answer(d, down=""):
             def fetch(url, **k):
+                url = getattr(url, "full_url", url)
                 if down and down in url: raise OSError("down")
                 return json.dumps(feed if "feed" in url else config).encode()
             with mock.patch.object(d, "fetch", fetch): return d.private_cameras()
@@ -172,7 +213,7 @@ class Collect(unittest.TestCase):
 
 
 class Describe(unittest.TestCase):
-    F = base64.b64encode(jpg(150, 150)).decode()
+    F, G = (base64.b64encode(jpg(150, 150, c)).decode() for c in ((90, 90, 90), (20, 60, 90)))
 
     def say(self, *a, texts=(), errors=None, d=b):
         with mock.patch.object(d, "post", side_effect=errors or answers(*texts)) as post: self.post = post; out = d.describe(*a)
@@ -189,22 +230,37 @@ class Describe(unittest.TestCase):
 
     def test_nobody_twice_is_said_honestly(self):
         self.assertEqual(self.say(["f1"], ["s1"], texts=["A car.", "No person is visible."]), b.UNCLEAR); self.assertEqual(self.post.call_count, 2)
-        self.assertEqual(self.say(["f1"], texts=["A car."]), b.UNCLEAR)
+
+    def test_a_text_about_something_else_is_not_called_nobody(self):
+        self.assertEqual(self.say(["f1"], texts=["A car."]), b.VAGUE)
 
     def test_no_to_every_picture_changes_the_words(self):
-        self.assertEqual(self.say([self.F, self.F], ["s1"], ["look"], texts=["No", "no."]), b.UNCLEAR)
+        self.assertEqual(self.say([self.F, self.F], ["s1"], ["look"], texts=["No", "no."]), b.UNCLEAR); self.assertEqual(self.post.call_count, 2)
         self.assertTrue(all(c[0][3] == b.LOOK_TIMEOUT for c in self.post.call_args_list))
 
     def test_any_yes_or_doubt_gives_the_normal_text(self):
-        for first in (["yes"], ["No", "Yes."], ["no", "unclear"], ["Not sure"]):
+        for first in (["yes"], ["No", "Yes."], ["no", "unclear"], ["Not sure"], ["No, but it may be a child"], ["No", "No person, or a blurry one"]):
             self.assertEqual(self.say([self.F], ["s1"], ["look"], texts=[*first, "A person walks."]), "A person walks.", first)
 
     def test_failing_check_gives_the_normal_text(self):
         self.assertEqual(self.say([self.F], ["s1"], ["look"], errors=[TimeoutError()] + answers("A person walks.")), "A person walks.")
 
     def test_short_event_checks_both_of_frigates_pictures(self):
-        self.say([self.F, self.F], None, [], texts=["No", "No"]); self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(self.say([self.F, self.G], None, [], texts=["No", "No"]), b.UNCLEAR); self.assertEqual(self.post.call_count, 2)
         self.assertEqual(size(sent(self.post.call_args)[1][0]), (336, 336))
+
+    def test_nobody_needs_two_different_pictures(self):
+        for pictures in ([self.F], [self.F, self.F]):
+            self.assertEqual(self.say(pictures, None, [], texts=["A person walks."]), "A person walks."); self.assertEqual(self.post.call_count, 1)
+
+    def test_a_repeated_sentence_is_said_once(self):
+        self.assertEqual(self.say(["f1"], texts=["A person walks.\nA person walks.\n A person walks. "]), "A person walks.")
+
+    def test_all_questions_share_one_time_limit(self):
+        t = time.monotonic
+        self.say(["f1"], None, None, t() + 20, texts=["A person walks."]); self.assertLessEqual(self.post.call_args[0][3], 20)
+        with self.assertRaises(TimeoutError): self.say(["f1"], None, None, t() + 0.5, texts=["A person walks."])
+        self.assertEqual(self.post.call_count, 0)
 
     def test_model_failing_means_no_text(self):
         with self.assertRaises(OSError): self.say(["f1"], errors=[OSError()])
@@ -218,8 +274,10 @@ class Describe(unittest.TestCase):
         self.say(["f1"], texts=["A person walks."]); self.assertEqual(self.post.call_args[0][2], {})
 
     def test_who_counts(self):
-        for t in ("A person walks.", "Two people stand.", "A child runs.", "A man waves."): self.assertTrue(b.shows_person(t), t)
-        for t in ("A black car is parked.", "No person is visible.", "No visible person is present.", "A mandate."): self.assertFalse(b.shows_person(t), t)
+        for t in ("A person walks.", "Two people stand.", "A child runs.", "A man waves.", "Someone waits.", "A delivery man rings.",
+                  "A cyclist passes.", "A person walks away. Nobody is visible in the last picture.", "A car is parked, but a person stands behind it."): self.assertTrue(b.shows_person(t), t)
+        for t in ("A black car is parked.", "No person is visible.", "No visible person is present.", "A mandate.", "Nobody is visible.",
+                  "There is no one in the picture.", "A person isn't visible.", "The driver's door is open.", "A pedestrian crossing is empty."): self.assertFalse(b.shows_person(t), t)
 
 
 class Tidy(unittest.TestCase):
@@ -253,12 +311,28 @@ def request(n):
 
 
 class Request(unittest.TestCase):
-    def test_first_and_last(self): self.assertEqual([size(x) for x in b.prepare(request(5))], [(384, 384)] * 2)
+    def test_first_and_last(self): self.assertEqual([size(x) for x in b.prepare(request(5))[1]], [(384, 384)] * 2)
+
+    def test_the_event_in_the_prompt(self):
+        for text, want in (("twoknock event 17.5-abc12", "17.5-abc12"), ("Look at 17.5-abc12", None), ("twoknock event {id}", None), ("twoknock event ../../x", None)):
+            doc = request(1); doc["messages"][0]["content"][0]["text"] = text; self.assertEqual(b.prepare(doc)[0], want, text)
+
+    def test_answers_are_forgotten_after_an_hour(self):
+        b.ANSWERS.clear(); b.keep_answer("1.0-a", "x"); later = time.monotonic() + b.KEEP + 1
+        with mock.patch.object(b.time, "monotonic", lambda: later): b.keep_answer("1.0-b", "y")
+        self.assertEqual(list(b.ANSWERS), ["1.0-b"])
 
     def test_refused(self):
         away = request(1); away["messages"][0]["content"][1]["image_url"]["url"] = "http://elsewhere.invalid/x.jpg"
         for doc in (request(0), away, dict(request(1), response_format={})):
             with self.assertRaises(ValueError): b.prepare(doc)
+
+
+    def test_only_jpeg_and_png_of_a_sane_size(self):
+        gif = io.BytesIO(); Image.new("RGB", (50, 50)).save(gif, "GIF")
+        with self.assertRaises(Exception): b.read_image(gif.getvalue())
+        with mock.patch.object(b, "MAX_PIXELS", 50 * 50 - 1), self.assertRaises(ValueError): b.read_image(jpg(50, 50))
+        self.assertEqual(b.read_image(jpg(3840, 2160)).size, (3840, 2160))
 
 
 class Settings(unittest.TestCase):
@@ -279,7 +353,7 @@ class Settings(unittest.TestCase):
     def test_refused(self):
         for name, value in {"VISION_URL": "", "VISION_MODEL": ""}.items():
             with self.assertRaises(SystemExit): load(**{name: value}).check_settings()
-        for name, value in {"CAMERA_HORIZONS": "driveway:2", "PICTURE_COUNT": "9", "VISION_EXTRA_BODY": "[1]", "GO2RTC_STREAMS": "porch",
+        for name, value in {"CAMERA_HORIZONS": "driveway:2", "PICTURE_COUNT": "9", "VISION_TIMEOUT_SECONDS": "200", "VISION_EXTRA_BODY": "[1]", "GO2RTC_STREAMS": "porch",
                             "DESCRIBE_KEY": "with space", "VISION_URL": "ftp://x/"}.items():
             with self.assertRaises(SystemExit, msg=name): load(**{name: value})
 
