@@ -115,7 +115,7 @@ Settings are environment variables. `1` means on and `0` means off. A wrong valu
 | `ALERT_TIME_ZONE` | `UTC` | For the time in alerts and for quiet hours, such as `Europe/London`. |
 | `ALERT_TIME_FORMAT` | `%H:%M` | How the time looks. `%I:%M %p` gives 09:30 PM. |
 | `ALERT_LABELS` | `person` | Frigate labels that alert, with commas. The AI part only describes people. |
-| `ALERT_COOLDOWN_SECONDS` | `120` | After an alert, new events on the same camera stay silent this long. |
+| `ALERT_COOLDOWN_SECONDS` | `120` | Seconds to wait between alerts on the same camera. Set to `0` to disable. |
 | `ALERT_QUIET_HOURS` | off | Such as `22:00-07:00`. Alerts still arrive, without a sound. |
 | `ALERT_MUTED_CAMERAS` | none | Cameras that never alert, with commas. |
 | `ALERT_REQUIRE_ZONE` | `0` | `1`: a camera that has zones in Frigate only alerts when the person was in one of them. |
@@ -127,6 +127,8 @@ Settings are environment variables. `1` means on and `0` means off. A wrong valu
 | `ALERT_AI_TITLE`, `ALERT_AI_TEXT` | `{what} at {camera} · AI`, `{time} · AI: {description}` | Words of the alert with a description. |
 | `ALERT_OFFLINE_TITLE`, `ALERT_OFFLINE_TEXT` | `{camera} is offline`, `No video for a few minutes. Check its power and network.` | Words when a camera stops. |
 | `ALERT_ONLINE_TITLE`, `ALERT_ONLINE_TEXT` | `{camera} is back online`, `Video is coming in again.` | Words when it is back. |
+
+**How cooldown works.** Suppose a second visit starts a minute after an alert. With the default two-minute cooldown, TwoKnock waits another minute. If Frigate still tracks a matching object in that review, TwoKnock sends one new alert using an active detection. The usual label, zone and privacy settings still apply. A visit that ended during cooldown stays silent. A long visit that already triggered an alert does not get repeated reminders.
 
 `{names}` is filled when Frigate recognised someone. In `settings.env`, put quotes around values with spaces.
 

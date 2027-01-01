@@ -42,6 +42,7 @@ class World:
         w.feed_up = w.event_up = w.review_up = w.config_up = lambda s: True
         w.push = lambda s: "sent"
         w.text = lambda s, e: None
+        w.ongoing = lambda s: []
         w.feed_reads = 0
 
         class Time:
@@ -62,6 +63,8 @@ class World:
         n.urllib = type("U", (), {"request": request, "error": urllib.error, "parse": n.urllib.parse})
 
         def get(path, timeout=10, raw=False):
+            if path.startswith("/api/events?in_progress=1"):
+                return w.ongoing(w.s())
             if "/snapshot.jpg" in path:
                 return b"x"
             if path.startswith("/api/events/"):
@@ -95,7 +98,12 @@ class World:
 
     def item(w, i, at=0, dur=60):
         w.items.append({"id": i, "camera": "driveway", "severity": "alert", "start_time": w.T0 + at,
-                        "end_time": w.T0 + at + dur, "data": {"objects": ["person"], "detections": [f"1.0-{i}"]}})
+                        "end_time": None if dur is None else w.T0 + at + dur,
+                        "data": {"objects": ["person"], "detections": [f"1.0-{i}"]}})
+
+    def track(w, i, **fields):
+        return dict({"id": f"1.0-{i}", "camera": "driveway", "label": "person", "zones": ["path"],
+                     "start_time": w.T0 + 60, "end_time": None}, **fields)
 
     def run(w, until):
         class Stop(BaseException):
@@ -175,6 +183,46 @@ class TwoSteps(unittest.TestCase):
 
     def test_cooldown(self):
         w = World(ALERT_AI="0"); w.item("a", 0); w.item("b", 60); w.item("c", 200); self.assertEqual(len(w.run(500)), 2)
+
+    def test_cooldown_uses_only_live_tracks_for_both_notices(self):
+        w = World(); w.item("a"); w.item("b", 52, None)
+        w.items[1]["data"].update(detections=["1.0-old", "1.0-b"], sub_labels=["Old name"])
+        w.ongoing = lambda s: [w.track("old", end_time=w.T0 + 90), w.track("b")]
+        w.text = lambda s, e: "Current" if e == "1.0-b" else "Earlier"
+        images = []
+        w.n.snapshot = lambda eid: images.append(eid) or b"x"
+        self.assertEqual(w.run(400), [(0, -1, False), (0, 0, True), (120, -1, False), (120, 0, True)])
+        self.assertEqual(images[-2:], ["1.0-b", "1.0-b"])
+        self.assertNotIn("Old name", w.shown[2][1])
+        self.assertIn("Current", w.shown[3][1])
+
+    def test_open_review_alone_is_not_presence(self):
+        w = World(ALERT_AI="0"); w.item("a"); w.item("b", 60, None)
+        w.zones["driveway"] = ["path"]
+        w.ongoing = lambda s: [w.track("other"), w.track("b", camera="porch"), w.track("b", label="car"),
+                               w.track("b", zones=["road"]), w.track("b", end_time=w.T0 + 110)]
+        self.assertEqual(w.run(180), [(0, 0, False)])
+
+    def test_cooldown_survives_restart_and_event_lookup_failure(self):
+        w = World(ALERT_AI="0"); w.item("a"); w.item("b", 60, None)
+        self.assertEqual(w.run(90), [(0, 0, False)])
+        v = World(w.dir, t=w.t, ALERT_AI="0"); v.items = w.items
+        def ongoing(s):
+            if s < 32:
+                raise TimeoutError
+            return [w.track("b")]
+        v.ongoing = ongoing
+        self.assertEqual(v.run(300), [(32, 0, False)])
+
+    def test_privacy_during_cooldown_skips_review(self):
+        w = World(ALERT_AI="0"); w.item("a"); w.item("b", 60, None)
+        w.ongoing = lambda s: [w.track("b")]
+        w.feed_up = lambda s: w.control.update(privacy=["driveway"] if 80 <= s < 115 else []) or True
+        self.assertEqual(w.run(180), [(0, 0, False)])
+
+    def test_zero_cooldown_does_not_need_presence_check(self):
+        w = World(ALERT_AI="0", ALERT_COOLDOWN_SECONDS="0"); w.item("a"); w.item("b", 1)
+        self.assertEqual(w.run(5), [(0, 0, False), (1, 0, False)])
 
     def test_restart_after_sending_does_not_repeat(self):
         w = World(); w.item("a"); a = list(w.run(150)); v = World(w.dir, t=w.t); v.items = w.items

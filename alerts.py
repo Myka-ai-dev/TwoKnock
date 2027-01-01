@@ -384,10 +384,28 @@ def send_review(item, image_event=None, priority=None):
     return result
 
 
+def active_review(item, configured, events):
+    """An open review can outlast its objects. Use only tracks that are still active."""
+    cam = item["camera"]
+    zones = configured.get(cam)
+    ids = {i for i in item["data"].get("detections") or [] if isinstance(i, str) and EVENT_ID.fullmatch(i)}
+    live = [e for e in events if isinstance(e, dict) and e.get("camera") == cam and e.get("id") in ids
+            and e.get("label") in LABELS and "end_time" in e and e["end_time"] is None
+            and (not zones or zones.intersection(e.get("zones") or []))]
+    if not live:
+        return None
+    live.sort(key=lambda e: e.get("start_time") or 0, reverse=True)
+    # The original names and snapshot may belong to someone who already left.
+    data = dict(item["data"], detections=[e["id"] for e in live],
+                objects=sorted({e["label"] for e in live}), sub_labels=[])
+    return dict(item, data=data, start_time=live[0].get("start_time") or item.get("start_time"))
+
+
 def process(items, state, retry_at, configured):
     now = time.time()
     handled, last_sent = state["handled"], state["last_sent"]
     changed, by_camera = False, {}
+    ongoing = None
     for item in items:
         rid = item.get("id")
         if not rid or rid in handled:
@@ -400,14 +418,33 @@ def process(items, state, retry_at, configured):
         end = item.get("end_time")
         if end is not None and end < now - FRESH:
             continue
-        if not zone_filter(item, configured):
+        cam = item["camera"]
+        # Leave new reviews unhandled during cooldown. The saved send time and
+        # Frigate's review start time let us recheck them even after a restart.
+        until = last_sent.get(cam, 0) + COOLDOWN
+        if COOLDOWN and cam in last_sent and (now < until or (item.get("start_time") or now) < until):
+            if end is not None:
+                handled[rid], changed = now, True
+                continue
+            if now < until or now < retry_at.get(cam, 0):
+                continue
+            if ongoing is None:  # one lookup per poll, shared by all cameras
+                try:
+                    ongoing = get("/api/events?in_progress=1&include_thumbnails=0&limit=500", timeout=2)
+                    if not isinstance(ongoing, list):
+                        raise ValueError("expected event list")
+                except Exception as e:
+                    log(f"could not check ongoing events ({type(e).__name__})")
+                    ongoing = []
+            item = active_review(item, configured, ongoing)
+            if not item:
+                continue
+        elif not zone_filter(item, configured):
             continue
-        by_camera.setdefault(item["camera"], []).append(item)
+        by_camera.setdefault(cam, []).append(item)
     for cam, group in by_camera.items():
         group.sort(key=lambda i: i.get("start_time") or 0, reverse=True)
-        if now - last_sent.get(cam, 0) < COOLDOWN:
-            result = "cooldown"
-        elif now < retry_at.get(cam, 0):
+        if now < retry_at.get(cam, 0):
             continue
         else:
             # Quiet when a loud follow-up (or its loud fallback) will come; loud otherwise.
