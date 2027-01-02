@@ -32,6 +32,8 @@ Here the model has to be able to look at pictures. Such models often have "visio
 
 There is no file to edit for this part. The descriptions begin with the next person Frigate sees. In LM Studio, switch on the server in the **Developer** tab first. If your AI runs on another computer at home, press **Custom Server** and type its address. More about it is under [Set up the AI descriptions](#set-up-the-ai-descriptions-optional).
 
+**This is new.** I tested it with pretend AI programs, and an earlier build of the Frigate button with a real Frigate 0.18.4. I have not yet tried it with a real Ollama or LM Studio, or on a real phone. If it doesn't work for you, [set it up by hand](#by-hand) and please open an issue.
+
 The same AI can serve [PorchLeaf](https://github.com/Myka-ai-dev/PorchLeaf#use-your-own-ai) (the dashboard with chat) and [LookupLantern](https://github.com/Myka-ai-dev/LookupLantern#use-your-own-ai) (web lookup).
 
 ## What is in here
