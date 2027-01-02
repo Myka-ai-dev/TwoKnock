@@ -41,7 +41,7 @@ The same AI can serve [PorchLeaf](https://github.com/Myka-ai-dev/PorchLeaf#use-y
 | `alerts.py` | Watches Frigate and sends the alerts. Python only, nothing to install. |
 | `describe.py` | Optional. Makes the AI descriptions with a vision model of your choice. |
 | `launcher.py`, `launcher.html` | Optional. The page that sets what is loud, silent or off. |
-| `connect.py` | Connects an AI from that page. |
+| `connect.py`, `network.py` | Connect an AI from that page, and only at home. |
 | `common.py` | Settings and checks that both use. |
 | `settings.env.example` | Example settings with invented camera names. |
 | `examples/` | The Frigate settings for the AI part, and two systemd service files. |
@@ -112,8 +112,8 @@ The steps are under [Use your own AI](#use-your-own-ai). Good to know:
 
 - It looks at four places on its own computer: ports 11434 (Ollama), 1234 (LM Studio), 8080 and 8090 (llama.cpp and others). It never searches your network, and it only connects an AI at home.
 - `alerts.py` then starts and stops `describe.py` by itself. You don't need a second program or service.
-- **Nothing gets quieter too early.** Until Frigate has really received a first description, you keep getting one loud alert. After that, the first notice is silent and the description is loud.
-- **The Frigate button** first checks that Frigate can reach TwoKnock. Then it adds what is in `examples/frigate.yml`, apart from the recording and snapshot lines, and restarts Frigate the way Frigate's own Restart button does. In Docker, Frigate only comes back by itself if its container has a restart policy. If Frigate already has AI settings of its own, TwoKnock leaves them alone and you do that part by hand.
+- **Nothing gets quieter too early.** Until Frigate has really received a first description, you keep getting one loud alert. After that, the first notice is silent and the description is loud. A camera that you had set to silent or off stays that way. If the AI part stops working, the plain alert is the loud one again.
+- **The Frigate button** first checks that Frigate can reach TwoKnock. Then it adds the `genai` and `objects` parts of `examples/frigate.yml` and restarts Frigate the way Frigate's own Restart button does. In Docker, Frigate only comes back by itself if its container has a restart policy. If there is anything about `genai` in Frigate's settings already, review summaries and switched-off parts included, TwoKnock leaves them alone and you do that part by hand.
 - **Keep the model loaded.** Ollama unloads a model after 5 quiet minutes, and then a description can come too late. Starting it with `OLLAMA_KEEP_ALIVE=-1` prevents that.
 - **Disconnect** stops `describe.py` and gives you one loud alert again. The settings stay in Frigate. They do no harm, and a next AI can use them.
 - The address, the model and the key are in `ai.json` in the `state` folder, which only the user who runs TwoKnock can read. The page never shows the key.

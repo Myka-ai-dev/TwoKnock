@@ -19,7 +19,6 @@ All settings come from environment variables; see README.md. Keys, pictures and 
 import base64
 import hashlib
 import hmac
-import http.client
 import io
 import ipaddress
 import json
@@ -27,7 +26,6 @@ import math
 import os
 import re
 import socket
-import ssl
 import sys
 import threading
 import time
@@ -38,6 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from PIL import Image
 
 import common
+import network
+from network import OPENER, TLS
 
 FRIGATE = common.address("FRIGATE_URL", "http://127.0.0.1:5000")
 GO2RTC = common.address("GO2RTC_URL", "http://127.0.0.1:1984")
@@ -53,6 +53,7 @@ PERSON_CHECK = common.switch("PERSON_CHECK", "1")
 HOST = common.text("DESCRIBE_HOST", "127.0.0.1")
 PORT = common.number("DESCRIBE_PORT", 11436, 1, 65535)
 LISTEN_KEY = common.secret("DESCRIBE_KEY")
+HELPER = os.environ.get("TWOKNOCK_HELPER") == "1"   # started by alerts.py, see connect.py
 
 # Per camera: the height in the picture (0 is the top, 1 the bottom) where a far-away person's feet would vanish.
 HORIZON = {}
@@ -66,7 +67,7 @@ for _camera, _value in common.pairs("CAMERA_HORIZONS").items():
 
 MAX_PIXELS = 16_000_000
 BUSY = threading.BoundedSemaphore(3)
-STATS = {"described": 0, "failed": 0, "sharp": 0, "frigate_pictures": 0}
+STATS = {"described": 0, "failed": 0, "sharp": 0, "frigate_pictures": 0, "delivered": 0}
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 EVENT_ID = re.compile(r"[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]{1,32}\Z")
 CAPTURE_AT = tuple(i * 1.25 for i in range(PICTURES))   # seconds after the request
@@ -97,73 +98,6 @@ Is there really a person in this picture? A blurry or partly hidden person count
 
 UNCLEAR = "Possible person, but nobody is clearly visible. The picture may be unclear, so check the camera."
 VAGUE = "Person detected, but the AI could not describe them clearly. Check the camera."
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect could carry the key and the pictures to another server."""
-    def redirect_request(self, *_):
-        return None
-
-
-class Deadline:
-    """For a socket: every send and read gets only the time that is left, so a trickle of data can't stretch a limit."""
-    deadline = 0
-
-    def limit(self):
-        left = self.deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("Out of time")
-        self.settimeout(left)
-
-    def recv_into(self, *args):
-        self.limit()
-        return super().recv_into(*args)
-
-    def send(self, *args):
-        self.limit()
-        return super().send(*args)
-
-    def sendall(self, *args):
-        self.limit()
-        return super().sendall(*args)
-
-
-class PlainSocket(Deadline, socket.socket):
-    pass
-
-
-class TlsSocket(Deadline, ssl.SSLSocket):
-    pass
-
-
-class PlainConnection(http.client.HTTPConnection):
-    def connect(self):
-        deadline = time.monotonic() + self.timeout
-        super().connect()
-        self.sock = PlainSocket(fileno=self.sock.detach())
-        self.sock.deadline = deadline
-
-
-class TlsConnection(http.client.HTTPSConnection):
-    def connect(self):
-        deadline = time.monotonic() + self.timeout
-        super().connect()   # makes a TlsSocket, because the context below says so
-        self.sock.deadline = deadline
-
-
-class PlainHandler(urllib.request.HTTPHandler):
-    def http_open(self, request):
-        return self.do_open(PlainConnection, request)
-
-
-class TlsHandler(urllib.request.HTTPSHandler):
-    def https_open(self, request):
-        return self.do_open(TlsConnection, request, context=TLS)
-
-
-TLS = ssl.create_default_context()
-TLS.sslsocket_class = TlsSocket
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect, PlainHandler, TlsHandler)
 
 
 def log(**fields):
@@ -480,7 +414,7 @@ def shows_person(text):
 def post(url, body, headers, timeout):
     request = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json", **headers})
-    with OPENER.open(request, timeout=timeout) as response:
+    with (network.HOME_OPENER if HELPER else OPENER).open(request, timeout=timeout) as response:
         raw = response.read(1_048_577)
     if len(raw) > 1_048_576:
         raise ValueError("Response too large")
@@ -578,8 +512,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.end_headers()
             self.wfile.write(raw)
+            return True
         except OSError:
-            pass
+            return False
 
     def allowed(self):
         if not LISTEN_KEY:
@@ -652,7 +587,8 @@ class Handler(BaseHTTPRequestHandler):
         answer = describe(images, sharp, look, received + TOTAL)
         if eid:
             keep_answer(eid, answer["choices"][0]["message"]["content"])
-        self.reply(200, answer)
+        if self.reply(200, answer) and eid:
+            STATS["delivered"] += 1   # to Frigate, with the right prompt: connect.py waits for this
 
 
 def check_settings():
@@ -684,13 +620,13 @@ def make_server(host, port):
 
 
 def end_with_parent():
-    """Started by alerts.py (see connect.py): when that stops, however it stops, this pipe closes and this program ends too."""
+    """When alerts.py stops, however it stops, this pipe closes and this program ends too."""
     sys.stdin.buffer.read()
     os._exit(0)
 
 
 if __name__ == "__main__":
-    if os.environ.get("TWOKNOCK_HELPER") == "1":
+    if HELPER:
         threading.Thread(target=end_with_parent, daemon=True).start()
     for warning in check_settings():
         log(warning=warning)

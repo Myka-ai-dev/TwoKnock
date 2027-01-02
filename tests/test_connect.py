@@ -17,7 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_alerts import load
 from test_launcher import Page
 from test_loopback import picture
+import common
 import connect
+import network
 
 
 def free_port():
@@ -38,7 +40,7 @@ class Pretend:
     """A pretend AI program and, on the same port, a pretend Frigate."""
     def __init__(self, test):
         me = self; self.asked, self.mode, self.key, self.names = [], "sees", "", ["tiny-vl", "tiny-text", "nomic-embed-text"]
-        self.more, self.config, self.calls, self.probe = {}, {"cameras": {"porch": {}}, "genai": {}, "objects": {"genai": {"enabled": False}}}, [], True
+        self.raw, self.more, self.config, self.calls, self.probe = "mqtt:\n  enabled: false\n# genai: later\n", {}, {"cameras": {"porch": {}}, "genai": {}, "objects": {"genai": {"enabled": False}}}, [], True
         self.hold = threading.Event(); self.hold.set()
 
         class Handler(BaseHTTPRequestHandler):
@@ -62,6 +64,8 @@ class Pretend:
                     me.calls.append((self.command, self.path, body))
                     if self.path == "/api/genai/probe": return self.out({"success": me.probe})
                     if self.path == "/api/config/set" and me.mode == "refuses": return self.out({"success": False}, 400)
+                    if self.path == "/api/config/set": me.raw += "genai:\n  twoknock:\nobjects:\n    prompt: twoknock event {id}\n"
+                    if me.mode == "answer lost": return self.close_connection
                     return self.out({"success": True})
                 if self.path in me.more: return self.out(me.more[self.path](body))
                 if self.path != "/v1/chat/completions": return self.out({}, 404)
@@ -98,7 +102,7 @@ class Connect(Page):
         for name, value in (("TICK", .1), ("PLACES", (("Ollama", self.ai.server.server_port), ("LM Studio", 1)))):
             p = mock.patch.object(connect, name, value); p.start(); self.addCleanup(p.stop)
         super().setUp(ALERT_DESCRIBE_URL=f"http://127.0.0.1:{self.port_of_describe}", **self.env)
-        self.setup = self.server.setup; self.addCleanup(self.setup.close); self.n.get = lambda path, timeout=10: self.ai.config
+        self.setup = self.server.setup; self.addCleanup(self.setup.close); self.n.get = lambda path, timeout=10: self.ai.raw if path.endswith("/raw") else self.ai.config
 
     test_choose_and_keep = test_odd_changes_change_nothing = test_page_and_unknown_paths = test_frigate_down = test_full_disk = test_busy_port_does_not_stop_alerts = None
 
@@ -106,14 +110,14 @@ class Connect(Page):
         code, said = self.call("POST", "/ai/" + step, d); self.assertEqual(code, want, said); return said
     def see(self): return self.call(path="/ai")[1]
     def connect(self, model="tiny-vl", key=""):
-        self.go("connect", address=self.ai.address, key=key, model=model); self.assertTrue(until(lambda: not self.setup.trying)); return self.see()
+        self.number = self.go("connect", address=self.ai.address, key=key, model=model)["attempt"]; self.assertTrue(until(lambda: not self.setup.trying)); return self.see()
 
     def describe(self):
         """What Frigate sends for one event."""
         import urllib.request
         body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "twoknock event 1800000000.0-abc"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(picture(320, 320)).decode()}}]}]}
         r = urllib.request.Request(f"http://127.0.0.1:{self.port_of_describe}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-        return json.loads(connect.OPENER.open(r, timeout=20).read())["choices"][0]["message"]["content"]
+        return json.loads(network.OPENER.open(r, timeout=20).read())["choices"][0]["message"]["content"]
 
     def test_from_nothing_to_descriptions(self):
         self.assertEqual(self.see(), {"by": "none"})
@@ -164,7 +168,9 @@ class Connect(Page):
     def test_cancel(self):
         self.ai.hold.clear(); self.go("connect", address=self.ai.address, key="", model="tiny-vl"); self.assertEqual(self.see()["trying"], "tiny-vl")
         self.assertIn("error", self.go("connect", 409, address=self.ai.address, key="", model="tiny-vl"))
-        self.assertTrue(until(lambda: self.ai.asked)); self.go("cancel"); self.assertTrue(until(lambda: not self.setup.trying, 3)); self.ai.hold.set(); self.assertEqual(self.see(), {"by": "none"})
+        self.assertTrue(until(lambda: self.ai.asked)); self.go("cancel", id="999"); self.assertEqual(self.see()["trying"], "tiny-vl")
+        self.assertEqual(self.go("cancel", id="1"), {"by": "none"}); self.ai.hold.set(); time.sleep(.5); self.assertEqual(self.see(), {"by": "none"}); self.assertFalse(self.setup.file.exists())
+        self.connect(); self.assertEqual(self.see()["last"]["id"], "2"); self.assertEqual(self.go("cancel", id="2")["model"], "tiny-vl")
 
     def test_which_models_see(self):
         self.ai.more["/api/show"] = lambda body: {"capabilities": ["completion", "vision"] if "vl" in body["model"] else ["completion"]}
@@ -179,10 +185,10 @@ class Connect(Page):
         self.assertEqual(self.go("look", address=self.ai.address.removeprefix("http://") + "/v1/", key="")["found"][0]["address"], self.ai.address)
         self.ai.mode = "moved"; self.assertIn("error", self.go("look", 409, address=self.ai.address, key=""))
         self.ai.mode, self.ai.key = "sees", "k"; self.assertIn("wants a key", self.go("look", 409, address=self.ai.address, key="")["error"])
-        for address, fine in (("127.0.0.1", 1), ("192.168.1.4", 1), ("100.100.1.1", 1), ("::1", 1), ("fd00::1", 1), ("::ffff:8.8.8.8", 0), ("1.1.1.1", 0), ("2606:4700::1", 0), ("fe80::1%eth0", 0)): self.assertEqual(connect.at_home(address), bool(fine), address)
+        for address, fine in (("127.0.0.1", 1), ("192.168.1.4", 1), ("100.100.1.1", 1), ("::1", 1), ("fd00::1", 1), ("::ffff:8.8.8.8", 0), ("1.1.1.1", 0), ("2606:4700::1", 0), ("fe80::1%eth0", 0)): self.assertEqual(network.at_home(address), bool(fine), address)
 
     def test_odd_requests(self):
-        for path, body in (("/ai/find", {"a": 1}), ("/ai/find", []), ("/ai/look", {"address": 1, "key": ""}), ("/ai/look", {"address": "x"}), ("/ai/connect", {}), ("/ai/nothing", {}), ("/ai", {})): self.assertEqual(self.call("POST", path, body)[0], 400, path)
+        for path, body in (("/ai/find", {"a": 1}), ("/ai/find", []), ("/ai/look", {"address": 1, "key": ""}), ("/ai/look", {"address": "x"}), ("/ai/connect", {}), ("/ai/cancel", {}), ("/ai/nothing", {}), ("/ai", {})): self.assertEqual(self.call("POST", path, body)[0], 400, path)
         for path in ("/ai/find", "/ai/frigate", "/ai/forget"): self.assertEqual(self.call("POST", path, {}, Origin="http://evil.example")[0], 403)
 
     def test_frigate_is_left_alone(self):
@@ -190,9 +196,35 @@ class Connect(Page):
         own = {"base_url": "http://x:1/v1", "roles": ["descriptions"]}
         for config in ({**start, "genai": {"mine": own}}, {**start, "objects": {"genai": {"enabled": True, "prompt": "Mine"}}}, {**start, "cameras": {"porch": {"objects": {"genai": {"enabled": True}}}}}, {**start, "genai": {"twoknock": {"roles": []}}}):
             self.ai.config = config; self.assertEqual(self.see()["frigate"], "other"); self.go("frigate", 409)
-        self.assertEqual(self.ai.calls, []); self.ai.config = {**start, "genai": {"chat": {"roles": ["chat"]}}}; self.assertEqual(self.see()["frigate"], "empty")
+        self.assertEqual({c[1] for c in self.ai.calls}, {"/api/genai/probe"}); self.ai.config = {**start, "genai": {"chat": {"roles": ["chat"]}}}; self.assertEqual(self.see()["frigate"], "other")
+        self.ai.config, plain = start, self.ai.raw
+        for more in ("objects:\n  genai:\n    enabled: false\n    prompt: Mine\n", "review: {genai: {enabled: true}}\n"):
+            self.ai.raw = plain + more; self.assertEqual(self.see()["frigate"], "other"); self.go("frigate", 409)
+        self.ai.raw = ""; self.assertEqual(self.see()["frigate"], "down"); self.go("frigate", 409); self.assertEqual({c[1] for c in self.ai.calls}, {"/api/genai/probe"})
+        self.ai.raw = plain; self.ai.calls.clear(); self.assertEqual(self.see()["frigate"], "empty")
         self.ai.probe = False; self.assertIn("can’t reach", self.go("frigate", 409)["error"]); self.assertEqual(len(self.ai.calls), 1)
         self.ai.probe, self.ai.mode = True, "refuses"; self.assertIn("did not accept", self.go("frigate", 409)["error"]); self.assertEqual([c[1] for c in self.ai.calls[1:]], ["/api/genai/probe", "/api/config/set"])
+
+    def test_frigate_saved_it_but_its_answer_got_lost(self):
+        self.connect(); self.assertTrue(until(lambda: self.setup.up)); self.ai.mode = "answer lost"
+        with mock.patch.object(self.setup, "tell_frigate", side_effect=lambda m, path, body, real=self.setup.tell_frigate: True if "probe" in path else real(m, path, body)): self.go("frigate")
+        self.assertEqual(self.see()["frigate"], "restarting"); self.setup.restarted = 0; self.assertEqual(self.see()["frigate"], "saved"); self.ai.mode = "sees"; self.ai.calls.clear()
+        self.go("frigate"); self.assertEqual([c[1] for c in self.ai.calls], ["/api/genai/probe", "/api/restart"])
+
+    def test_a_helper_that_is_down_makes_alerts_louder(self):
+        self.ai.config["cameras"]["garage"] = {}; self.connect(); self.assertTrue(until(lambda: self.setup.up)); self.call("POST", body={"camera": "porch", "kind": "first", "level": "off"}); self.describe(); self.assertTrue(until(lambda: self.n.AI))
+        self.assertEqual(self.n.sounds("porch"), ("off", "off", True)); self.assertEqual(self.n.sounds("garage"), ("silent", "loud", True))   # a camera that was off stays off
+        self.call("POST", body={"camera": "garage", "kind": "first", "level": "off"}); self.assertEqual(self.n.sounds("garage"), ("off", "loud", True))
+        with mock.patch.object(self.setup, "health", lambda: None): self.assertTrue(until(lambda: self.n.AI_DOWN)); self.assertEqual(self.n.sounds("garage"), ("loud", "loud", False)); self.assertEqual(self.n.sounds("porch"), ("off", "off", False))
+        self.assertTrue(until(lambda: self.n.AI)); self.go("forget"); self.assertEqual((self.n.sounds("garage"), self.n.sounds("porch")), (("loud", "loud", False), ("off", "off", False)))
+
+    def test_names_that_lead_elsewhere(self):
+        import network, urllib.request
+        with mock.patch.object(network, "at_home", lambda ip: False):
+            self.assertIn("on the internet", self.go("look", 409, address=self.ai.address, key="")["error"])
+            with self.assertRaises(OSError): network.HOME_OPENER.open(self.ai.address + "/v1/models", timeout=3)
+        self.ai.mode = "moved"
+        with self.assertRaises(OSError): network.OPENER.open(self.ai.address + "/v1/models", timeout=3)
 
     def test_no_pillow(self):
         with mock.patch.object(connect.importlib.util, "find_spec", lambda name: None): self.assertIn("Pillow", self.go("connect", 409, address=self.ai.address, key="", model="tiny-vl")["error"])
@@ -210,7 +242,37 @@ class SettingsWin(unittest.TestCase):
     def test_settings_file_decides(self):
         for settings in ({"ALERT_AI": "1", "ALERT_DESCRIBE_URL": "http://127.0.0.1:1"}, {"ALERT_AI": "0"}):   # the second has no ALERT_DESCRIBE_URL
             n, _ = load(ALERT_PAGE="1", **settings); s = connect.Setup(n); s.start(); self.assertEqual(s.shown({}), {"by": "file"}); self.assertIsNone(s.child)
-            with self.assertRaises(connect.Failed): s.connect("http://127.0.0.1", "", "x")
+            before = n.AI
+            for step in (lambda: s.connect("http://127.0.0.1", "", "x"), s.forget, lambda: s.cancel("1"), s.set_frigate): self.assertRaises(connect.Failed, step)
+            self.assertEqual(n.AI, before)
+
+    def test_a_bad_describe_key_only_matters_to_the_ai(self):
+        n, _ = load(ALERT_PAGE="1", ALERT_AI="0", ALERT_DESCRIBE_URL="http://127.0.0.1:1", DESCRIBE_KEY_FILE="/nowhere"); s = connect.Setup(n)
+        with self.assertRaisesRegex(connect.Failed, "DESCRIBE_KEY_FILE"): s.connect("http://127.0.0.1", "", "x")
+        with self.assertRaises(SystemExit): load(ALERT_AI="1", ALERT_DESCRIBE_URL="http://127.0.0.1:1", DESCRIBE_KEY_FILE="/nowhere")
+
+
+class Sounds(unittest.TestCase):
+    """What comes out of the phone when the AI comes and goes during an alert."""
+    def go(self, choices, change, at=5, down=False, text=None):
+        from test_alerts import World
+        w = World(ALERT_AI="0"); w.item("a"); w.text = lambda s, e: text
+        (Path(w.dir) / "choices.json").write_text(json.dumps({"levels": choices})); n = w.n; n.MANAGED = n.AI = True
+        real = n.process_followups
+        def step(*a):
+            if w.s() >= at: n.AI, n.AI_DOWN = change, down
+            return real(*a)
+        n.process_followups = step; return [("loud" if p >= 0 else "silent", ai) for _, p, ai in w.run(400)]
+
+    def test_it_goes_away_during_an_alert(self):
+        for choices, want in (({}, ["silent", "loud"]), ({"*": {"first": "off"}}, ["loud"]), ({"*": {"first": "off", "ai": "off"}}, []), ({"*": {"first": "silent", "ai": "silent"}}, ["silent"])):
+            self.assertEqual([p for p, _ in self.go(choices, False, down=True)], want, choices)
+
+    def test_begins_and_ends(self):
+        for first in common.LEVELS:
+            rows = connect.begins({"*": {"first": first, "offline": "off"}, "porch": {"online": "off"}}); self.assertEqual(rows["*"]["ai"], first); self.assertEqual(rows["*"]["offline"], "off")
+            self.assertEqual(connect.ends(rows)["*"], {"first": first, "offline": "off"})
+        self.assertEqual(connect.ends({"*": {"first": "off"}, "porch": {"ai": "silent"}, "gate": {"online": "off"}}), {"*": {"first": "loud"}, "porch": {"first": "silent"}, "gate": {"online": "off"}})
 
 
 if __name__ == "__main__":

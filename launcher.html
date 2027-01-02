@@ -102,25 +102,27 @@ function home(d) {
   const b = d.brain || d;
   if (b.by === 'file') { step(says('Set up in the settings file.')); resting = true; return; }
   if (b.by === 'none') { step(says('Let an AI that runs at home say what it sees, such as “A person in a red top walks up the driveway.” TwoKnock can look for it.'), row(act('Connect your AI', find, true))); resting = true; return; }
-  const words = b.works ? 'Descriptions come from ' + b.model + '.' : !b.up ? b.model + ' is connected. The AI part is starting…' : {
+  const going = b.works && ['ready', 'down', 'restarting'].includes(b.frigate), ready = b.up && !going && (b.frigate === 'empty' || b.frigate === 'saved');
+  const words = going ? 'Descriptions come from ' + b.model + '.' : !b.up ? b.model + ' is connected. The AI part is starting…' : {
     ready: b.model + ' is connected. It starts with the next person Frigate sees. Until then you get one alert, as before.',
     empty: b.model + ' is connected. One more step: Frigate has to ask it for descriptions.',
     restarting: 'Frigate is restarting. This takes about a minute. If it doesn’t come back, start it the way you usually do.',
+    saved: b.model + ' is connected and the settings are in Frigate. Frigate has to restart to start using them.',
     other: b.model + ' is connected, but Frigate already has AI settings of its own. TwoKnock leaves those alone. The README shows what to change.',
     byhand: b.model + ' is connected. Because you set DESCRIBE_KEY, add the last settings to Frigate yourself. The README shows them.',
     down: b.model + ' is connected, but Frigate isn’t answering.'}[b.frigate];
-  const last = b.up && !b.works && b.frigate === 'empty';
   step(says(words), b.cloud ? fine('This looks like a cloud model, so camera pictures leave your home.') : null,
-    row(last ? act('Set it up in Frigate', askFrigate, true) : null, act('Change', find), act('Disconnect', () => { step(says('Disconnect the AI? You get one loud alert again, without a description.'), row(act('Disconnect', async () => { const mine = step(says('One moment…')); try { await tell('forget'); } catch (e) { if (mine === turn) return trouble(e, refresh); } refresh(true); }, true), act('Keep it', () => refresh(true)))); })));
+    row(ready ? act(b.frigate === 'saved' ? 'Restart Frigate' : 'Set it up in Frigate', () => askFrigate(b.frigate === 'saved'), true) : null, act('Change', find), act('Disconnect', () => { step(says('Disconnect the AI? You get one loud alert again, without a description.'), row(act('Disconnect', async () => { const mine = step(says('One moment…')); try { await tell('forget'); } catch (e) { if (mine === turn) trouble(e, () => refresh(true)); return; } if (mine === turn) refresh(true); }, true), act('Keep it', () => refresh(true)))); })));
   resting = true;
 }
 function trouble(e, again) { step(says(wrong(e), true), row(act('Try again', again, true), act('Close', () => refresh(true)))); }
 async function refresh(force) {
+  if (force && busy) { const mine = turn; await rest(300); if (mine === turn) refresh(true); return; }
   const mine = turn; if (!force && (!resting || document.hidden || busy)) return;
-  try { const d = await ask(); if (mine !== turn || busy || !force && !resting) return; const same = now && JSON.stringify(d) === JSON.stringify(now); now = d; if (force || !same) { const at = document.activeElement && document.activeElement.id; draw(); home(d); if (at && $(at)) $(at).focus(); } } catch (e) { if (force) trouble(e, () => refresh(true)); }
+  try { const d = await ask(); if (mine !== turn || !force && !resting) return; if (busy) { if (force) refresh(true); return; } const same = now && JSON.stringify(d) === JSON.stringify(now); now = d; if (force || !same) { const at = document.activeElement && document.activeElement.id; draw(); home(d); if (at && $(at)) $(at).focus(); } } catch (e) { if (force) trouble(e, () => refresh(true)); }
 }
-function askFrigate() { step(says('TwoKnock adds its AI settings to Frigate and restarts it.'), fine('The cameras stop recording for about a minute. Nothing else in Frigate changes.'), row(act('Add and restart Frigate', setFrigate, true), act('Not now', () => refresh(true)))); }
-async function setFrigate() { const mine = step(says('Checking that Frigate can reach TwoKnock…')); try { await tell('frigate'); if (mine === turn) refresh(true); } catch (e) { if (mine === turn) trouble(e, askFrigate); } }
+function askFrigate(saved) { step(says(saved ? 'Frigate restarts now.' : 'TwoKnock adds its AI settings to Frigate and restarts it.'), fine('The cameras stop recording for about a minute.' + (saved ? '' : ' Nothing else in Frigate changes.')), row(act(saved ? 'Restart Frigate' : 'Add and restart Frigate', setFrigate, true), act('Not now', () => refresh(true)))); }
+async function setFrigate() { const mine = step(says('Checking that Frigate can reach TwoKnock…')); try { await tell('frigate'); if (mine === turn) refresh(true); } catch (e) { if (mine === turn) trouble(e, () => refresh(true)); } }
 async function find() {
   const mine = step(says('Looking on the computer TwoKnock runs on…')); let d;
   try { d = await tell('find'); } catch (e) { if (mine === turn) trouble(e, find); return; }
@@ -143,18 +145,24 @@ function custom() {
   form.append(said, row(go, act('Back', find)));
   const mine = step(says('For an AI on another computer at home. It has to allow connections from your network, and speak the same language as Ollama and LM Studio (OpenAI-style).'), form); where.focus();
   form.onsubmit = async e => { e.preventDefault(); if (go.disabled) return; go.disabled = true; go.textContent = 'Looking…'; said.textContent = '';
-    try { const {found} = await tell('look', {address: where.value, key: key.value}); if (mine !== turn) return; if (usable(found[0]).length) return list(found, key.value); said.textContent = 'It answers, but it has no model that can look at pictures yet.'; } catch (x) { said.textContent = wrong(x); }
+    const secret = key.value;
+    try { const {found} = await tell('look', {address: where.value, key: secret}); if (mine !== turn) return; if (usable(found[0]).length) return list(found, secret); said.textContent = 'It answers, but it has no model that can look at pictures yet.'; } catch (x) { said.textContent = wrong(x); }
     go.disabled = false; go.textContent = 'Find its models'; };
 }
 async function test(f, key, model) {
-  const mine = step(says('Showing ' + model + ' two drawn pictures…'), fine('The first answer can take a few minutes, because the model has to load. No camera pictures are used.'), row(act('Cancel', () => { turn++; tell('cancel').catch(() => {}); list([f], key); })));
+  const mine = step(says('Showing ' + model + ' two drawn pictures…'), fine('The first answer can take a few minutes, because the model has to load. No camera pictures are used.'), row(act('Cancel', stop)));
+  let id = '', over = false;
+  async function stop() { over = true; const at = step(says('Stopping…')); if (!id) return; try { const b = await tell('cancel', {id}); if (at !== turn) return; if (b.last && b.last.id === id && b.last.fine) refresh(true); else list([f], key); } catch (e) { if (at === turn) trouble(e, () => refresh(true)); } }
+  const done = last => step(says(model + ' can see, and is connected.'), last.slow ? fine('It is slow on this computer, so its descriptions may come late. A smaller model is faster.') : null, row(act('Next', () => refresh(true), true)));
   const again = e => { if (mine === turn) step(says(wrong(e), true), fine('Nothing was changed.'), row(act('Try again', () => test(f, key, model), true), act('Pick another model', () => list([f], key)))); };
+  const unclear = () => { if (mine === turn) step(says('TwoKnock stopped answering, so it isn’t clear whether the model was connected.', true), row(act('Look', () => refresh(true), true))); };
   try {
     let b = await tell('connect', {address: f.address, key, model});
-    while (b.trying) { await rest(700); if (mine !== turn) return; try { b = await ask(null, 'ai'); } catch (e) { if (!(e instanceof TypeError)) throw e; } }
-    if (mine !== turn) return; if (!b.last || !b.last.fine) return again(new Error(b.last ? b.last.words : 'It was stopped.'));
-    step(says(model + ' can see, and is connected.'), b.last.slow ? fine('It is slow on this computer, so its descriptions may come late. A smaller model is faster.') : null, row(act('Next', () => refresh(true), true)));
-  } catch (e) { again(e); }
+    id = b.attempt || ''; if (over) return stop();
+    for (let lost = 0; b.trying && b.id === id;) { await rest(700); if (mine !== turn) return; try { b = await ask(null, 'ai'); lost = 0; } catch (e) { if (!(e instanceof TypeError)) throw e; if (++lost > 20) return unclear(); } }
+    if (mine !== turn) return; if (!b.last || b.last.id !== id) return again(new Error('It was stopped.')); if (!b.last.fine) return again(new Error(b.last.words));
+    done(b.last);
+  } catch (e) { if (over) return list([f], key); if (e instanceof TypeError) return unclear(); again(e); }
 }
 setInterval(() => refresh(), 5000);
 ask().then(d => { now = d; draw(); home(d); }, e => { $('note').textContent = e instanceof TypeError ? 'TwoKnock isn’t answering.' : e.message; $('note').className = 'warn'; });

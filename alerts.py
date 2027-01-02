@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +25,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import common
+import network
 
 FRIGATE = common.address("FRIGATE_URL", "http://127.0.0.1:5000")
 PUSHOVER_URL = "https://api.pushover.net/1/messages.json"
@@ -35,7 +37,7 @@ POLL = common.number("ALERT_POLL_SECONDS", 1, 1, 60, float)
 OFFLINE_AFTER = common.number("CAMERA_OFFLINE_SECONDS", 180, 0, 86400)   # 0: no offline messages
 MUTED = common.names("ALERT_MUTED_CAMERAS")
 REQUIRE_ZONE = common.switch("ALERT_REQUIRE_ZONE")
-AI = common.switch("ALERT_AI")   # connect.py changes it when an AI is connected on the page
+AI = common.switch("ALERT_AI")
 AI_WAIT = common.number("ALERT_AI_WAIT_SECONDS", 90, *common.WAIT_RANGE)
 PAGE = common.switch("ALERT_PAGE")
 PAGE_HOST, PAGE_PORT = common.text("ALERT_PAGE_HOST", "127.0.0.1"), common.number("ALERT_PAGE_PORT", 8095, 1, 65535)
@@ -47,7 +49,14 @@ if PAGE_KEY and len(PAGE_KEY) < 12:
 CONTROL_URL = common.address("ALERT_CONTROL_URL")
 # describe.py on this machine. Set it to nothing when the descriptions come from somewhere else.
 DESCRIBE_URL = common.address("ALERT_DESCRIBE_URL", f"http://127.0.0.1:{common.number('DESCRIBE_PORT', 11436, 1, 65535)}")
-DESCRIBE_KEY = common.secret("DESCRIBE_KEY") if (AI or PAGE) and DESCRIBE_URL else ""
+DESCRIBE_KEY, DESCRIBE_TROUBLE = "", ""
+if (AI or PAGE) and DESCRIBE_URL:
+    try:
+        DESCRIBE_KEY = common.secret("DESCRIBE_KEY")
+    except SystemExit as _problem:
+        if AI:
+            raise
+        DESCRIBE_TROUBLE = str(_problem)   # without the AI it only matters to connect.py
 # Not checked: the link is only passed on to the phone, so app links such as myapp:// are fine too.
 LINK, LINK_TITLE = common.text("ALERT_LINK_URL"), common.text("ALERT_LINK_TITLE", "Open Frigate")
 TIME_FORMAT = common.text("ALERT_TIME_FORMAT", "%H:%M")
@@ -104,9 +113,24 @@ QUIET = quiet_hours(common.text("ALERT_QUIET_HOURS"))
 CHOICES = {"now": common.read_choices(None)}   # replaced as a whole by launcher.py, never changed in place
 
 
+# An AI that was connected on the page (connect.py) can come and go while this runs. MANAGED: there may be one. AI is then
+# only true while it works, and AI_DOWN while it should work but doesn't. Changed and read together, under this lock.
+MANAGED, AI_DOWN, SOUND = False, False, threading.RLock()
+
+
 def level(cam, kind):
     levels = CHOICES["now"]["levels"]
-    return levels.get(cam, {}).get(kind) or levels.get("*", {}).get(kind) or ("silent" if kind == "first" and AI else "loud")
+    return levels.get(cam, {}).get(kind) or levels.get("*", {}).get(kind) or ("silent" if kind == "first" and (AI or AI_DOWN) else "loud")
+
+
+def sounds(cam):
+    """(level of the first notice, level of the AI text, does the AI work), all from one moment."""
+    with SOUND:
+        first, ai = level(cam, "first"), level(cam, "ai")
+        if AI or not MANAGED:
+            return first, ai, AI
+        only = min(first, ai, key=common.LEVELS.index) if AI_DOWN else first   # one alert has to do the work of both
+        return only, only, False
 
 
 def ai_wait():
@@ -497,7 +521,8 @@ def process(items, state, retry_at, configured):
             continue
         else:
             # Normally quiet when a loud follow-up (or its loud fallback) will come; loud otherwise.
-            first, second = level(cam, "first"), level(cam, "ai") if AI else "off"
+            first, second, works = sounds(cam)
+            second = second if works else "off"
             follow = second != "off" and any(isinstance(v, str) and EVENT_ID.fullmatch(v)
                                              for v in ((group[0].get("data") or {}).get("detections") or []))
             if not follow and second != "off":  # no AI text can come: the one alert takes its place too
@@ -573,7 +598,7 @@ def described(eid):
     req = urllib.request.Request(DESCRIBE_URL + "/described/" + eid,
                                  headers={"Authorization": "Bearer " + DESCRIBE_KEY} if DESCRIBE_KEY else {})
     try:
-        with urllib.request.urlopen(req, timeout=1) as r:
+        with network.OPENER.open(req, timeout=1) as r:
             return json.loads(r.read(65536)).get("description")
     except urllib.error.HTTPError as e:
         if e.code == 401 and not KEY_REFUSED:
@@ -635,13 +660,13 @@ def process_pending(rid, item, state, configured, budget):
         return True, budget
     if now < item.get("next_check", 0):
         return False, budget
-    age, first, wanted = now - item["created"], item.get("first", "silent"), level(cam, "ai")
+    age, first, (_, wanted, works) = now - item["created"], item.get("first", "silent"), sounds(cam)
     # Is a plain alert still owed when the AI is late? Only once, and not when the first notice already was enough.
     owed = not item.get("plain") and (first == "off" or wanted == "loud" and first != "loud")
     if wanted == "off" or not owed and age > LATE_TTL:
         del pending[rid]
         return True, budget
-    due = owed and (not AI or age >= ai_wait())
+    due = owed and (not works or age >= ai_wait())
     if not due and not item.get("description") and budget <= 0:
         return False, budget  # no lookups left this round; it keeps its place in the queue
     # The zone check already passed when this was queued. Here it only narrows the events to those in the zone;
@@ -652,7 +677,7 @@ def process_pending(rid, item, state, configured, budget):
             item.pop("image_event", None)
             item.pop("description", None)
     description = item.get("description")
-    if AI and not description:
+    if works and not description:
         # At the deadline, always look one last time before falling back.
         description, left = find_description(item, len(item["events"]) if due else budget)
         budget = budget if due else left
@@ -669,7 +694,7 @@ def process_pending(rid, item, state, configured, budget):
         item["unsure"] = item.get("unsure") or result == "unsure"
         item["next_check"] = time.time() + 30
         return True, budget
-    if not description and AI and result in ("sent", "unsure"):
+    if not description and works and result in ("sent", "unsure"):
         item["plain"] = True  # the AI text may still follow, without a sound
         item.pop("unsure", None)
         return True, budget

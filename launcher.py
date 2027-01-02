@@ -17,8 +17,7 @@ import connect
 
 PAGE = Path(__file__).resolve().with_name("launcher.html")
 LIMIT = 2048   # bytes in one change
-SAVING = threading.Lock()
-AI_STEPS = {"/ai/find": set(), "/ai/look": {"address", "key"}, "/ai/connect": {"address", "key", "model"}, "/ai/cancel": set(),
+AI_STEPS = {"/ai/find": set(), "/ai/look": {"address", "key"}, "/ai/connect": {"address", "key", "model"}, "/ai/cancel": {"id"},
             "/ai/forget": set(), "/ai/frigate": set()}
 
 
@@ -115,7 +114,7 @@ def handler(alerts, setup):
             known = sorted(config["cameras"]) if config else None
             names = known if known is not None else sorted(c for c in chosen["levels"] if c != "*")
             quiet = chosen.get("quiet", alerts.common.text("ALERT_QUIET_HOURS"))
-            return {"ai": alerts.AI, "brain": setup.shown(config), "frigate": known is not None, "wait": alerts.ai_wait(), "quiet": quiet.replace(" ", ""),
+            return {"ai": alerts.AI or alerts.AI_DOWN, "brain": setup.shown(config), "frigate": known is not None, "wait": alerts.ai_wait(), "quiet": quiet.replace(" ", ""),
                     "cameras": [{"id": c, "name": alerts.pretty(c), "muted": c in alerts.MUTED,
                                  "levels": {k: alerts.level(c, k) for k in common.KINDS}} for c in names]}
 
@@ -150,7 +149,7 @@ def handler(alerts, setup):
                 cameras = (self.frigate() or {}).get("cameras") if isinstance(change, dict) and change.get("camera", "*") != "*" else []
                 if cameras is None:
                     return self.answer(503, {"error": "Frigate is not answering. Try again."})
-                with SAVING:
+                with connect.SAVING:
                     alerts.save_choices(changed(alerts.CHOICES["now"], change, cameras))
             except (ValueError, TypeError, RecursionError):
                 return self.answer(400, {"error": "not a proper change"})
@@ -169,9 +168,13 @@ def handler(alerts, setup):
                 if step == "look":
                     return self.answer(200, {"found": [setup.look(d["address"], d["key"])]})
                 if step == "connect":
-                    setup.connect(d["address"], d["key"], d["model"])
+                    number = setup.connect(d["address"], d["key"], d["model"])
+                    return self.answer(200, {**setup.shown(None), "attempt": number})
                 else:
-                    {"cancel": setup.cancel, "forget": setup.forget, "frigate": setup.set_frigate}[step]()
+                    {"cancel": lambda: setup.cancel(d["id"]), "forget": setup.forget, "frigate": setup.set_frigate}[step]()
+            except OSError as e:
+                alerts.log(f"a change of the AI could not be saved ({type(e).__name__})")
+                return self.answer(500, {"error": "That could not be saved. Try again."})
             except connect.Failed as e:
                 return self.answer(409, {"error": str(e)})
             self.answer(200, setup.shown(self.frigate()))
