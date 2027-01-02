@@ -217,7 +217,7 @@ class Setup:
         self.fixed = bool(alerts.AI or common.text("VISION_URL") or not alerts.DESCRIBE_URL)   # the settings decide
         self.lock, self.wake = threading.Lock(), threading.Event()
         self.kept, self.child, self.born, self.trying, self.last, self.restarted, self.tries = None, None, 0, None, None, 0, 0
-        self.ready, self.failures = threading.Event(), 0   # of describe.py
+        self.ready, self.failures, self.silent = threading.Event(), 0, 0   # of describe.py
         self.frigate_busy, self.up, self.closing = threading.Lock(), False, False
 
     # --- what is kept ---
@@ -280,6 +280,9 @@ class Setup:
             self.wake.clear()
 
     def tick(self):
+        if self.kept and self.trouble():
+            self.failures = 2
+            return
         with self.lock:
             if self.kept and not self.running() and time.monotonic() - self.born > 2 * TICK:
                 self.born = time.monotonic()
@@ -294,6 +297,9 @@ class Setup:
             if kept is not self.kept or child is not self.child:
                 return   # changed in the meantime; the next look counts
             self.up = counts is not None
+            self.silent = 0 if self.up or not self.ready.is_set() else self.silent + 1
+            if self.silent > 5:   # it runs, but never answers
+                self.failures = 2
             if self.up and not kept["works"] and counts.get("delivered"):
                 self.keep({**kept, "works": True})
                 self.alerts.log("Frigate got its first AI description: from now on the description is the loud alert")
@@ -324,7 +330,7 @@ class Setup:
 
     def end_child(self):
         child, self.child, self.born, self.up = self.child, None, -1000, False
-        self.failures = 0
+        self.failures = self.silent = 0
         self.sound()
         if child:
             child.stdin.close()
@@ -360,6 +366,18 @@ class Setup:
             one.join(max(0, end - time.monotonic()))
         return [one for one in found if one]
 
+    def trouble(self):
+        """What in the settings would keep describe.py from working, or its key from going to the right place."""
+        if self.alerts.DESCRIBE_TROUBLE:
+            return self.alerts.DESCRIBE_TROUBLE.removeprefix("settings: ")
+        host, there = common.text("DESCRIBE_HOST", "127.0.0.1"), urllib.parse.urlsplit(self.alerts.DESCRIBE_URL)
+        same = host == there.hostname or common.is_loopback(there.hostname) and (common.is_loopback(host) or host in ("0.0.0.0", "::"))
+        if not same or there.port != common.number("DESCRIBE_PORT", 11436, 1, 65535):
+            return "ALERT_DESCRIBE_URL has to lead to DESCRIBE_HOST and DESCRIBE_PORT"
+        if not common.is_loopback(host) and not self.alerts.DESCRIBE_KEY:
+            return "DESCRIBE_HOST is open to other machines, so DESCRIBE_KEY is needed"
+        return "DESCRIBE_KEY must be at least 24 characters" if 0 < len(self.alerts.DESCRIBE_KEY) < 24 else ""
+
     def mine(self):
         if self.fixed:
             raise Failed("The AI is set in the settings file. Change it there.")
@@ -373,13 +391,11 @@ class Setup:
     def connect(self, address, key, model):
         """Starts a try in the background; shown() tells how it goes. Returns its number."""
         self.mine()
-        if self.alerts.DESCRIBE_TROUBLE:
-            raise Failed("There is a problem in the settings file: " + self.alerts.DESCRIBE_TROUBLE.removeprefix("settings: ") + ".")
+        if self.trouble():
+            raise Failed("There is a problem in the settings file: " + self.trouble() + ".")
         if not importlib.util.find_spec("PIL"):
             raise Failed("The AI part needs the add-on Pillow on the computer TwoKnock runs on. "
                          "The README says how to add it. Restart TwoKnock after that.")
-        if self.alerts.DESCRIBE_KEY and len(self.alerts.DESCRIBE_KEY) < 24:
-            raise Failed("There is a problem in the settings file: DESCRIBE_KEY must be at least 24 characters.")
         if not isinstance(model, str) or not 0 < len(model) <= 300 or not model.isprintable():
             raise Failed("Pick a model.")
         server = Server(address, key)
@@ -450,7 +466,7 @@ class Setup:
         since = time.monotonic() - self.restarted if self.restarted else 1000
         if not isinstance(config, dict):
             return "restarting" if since < 180 else "down"
-        mine = lambda g: isinstance(g, dict) and g.get("enabled") and g.get("prompt") == PROMPT
+        mine = lambda g: isinstance(g, dict) and g.get("enabled") and g.get("prompt") == PROMPT and "person" in (g.get("objects") or [])
         if any(isinstance(g, dict) and "descriptions" in (g.get("roles") or []) and self.leads_here(str(g.get("base_url")))
                for g in (config.get("genai") or {}).values()) \
                 and any(mine((c.get("objects") or {}).get("genai")) for c in config.get("cameras", {}).values()):
@@ -473,9 +489,24 @@ class Setup:
         return address.rstrip("/") == self.alerts.DESCRIBE_URL + "/v1"
 
     def has_ours(self, written):
-        lines = [line.partition(" #")[0].strip() for line in written.splitlines() if not line.lstrip().startswith("#")]
-        said = lambda name, value: any(re.fullmatch(rf"""{name}: *["']?{re.escape(value)}["']?""", line) for line in lines)
-        return said("prompt", PROMPT) and said("base_url", self.alerts.DESCRIBE_URL + "/v1")
+        """Are the settings from set_frigate in this file, and switched on?"""
+        def part(lines, name):
+            """The lines under "name:", without the indent of the first."""
+            for at, line in enumerate(lines):
+                if line.rstrip() == name + ":":
+                    under = []
+                    for one in lines[at + 1:]:
+                        if one[0] not in " -":
+                            break
+                        under.append(one)
+                    indent = len(under[0]) - len(under[0].lstrip()) if under else 0
+                    return [one[indent:] for one in under]
+            return []
+        lines = [line.partition(" #")[0].rstrip() for line in written.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        said = lambda under, name, value: any(re.fullmatch(rf"""{name}: *["']?{re.escape(value)}["']?""", line) for line in under)
+        writer, asks = part(part(lines, "genai"), "twoknock"), part(part(lines, "objects"), "genai")
+        return said(writer, "base_url", self.alerts.DESCRIBE_URL + "/v1") and "- descriptions" in [line.strip() for line in part(writer, "roles")] \
+            and said(asks, "enabled", "true") and said(asks, "prompt", PROMPT) and "- person" in [line.strip() for line in part(asks, "objects")]
 
     def written(self):
         """Frigate's settings file as it is saved now; None when it can't be read."""

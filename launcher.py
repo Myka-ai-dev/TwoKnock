@@ -151,7 +151,7 @@ def handler(alerts, setup):
                 if cameras is None:
                     return self.answer(503, {"error": "Frigate is not answering. Try again."})
                 with SAVING:
-                    alerts.save_choices(changed(alerts.choices_now(), change, cameras))
+                    alerts.save_choices(changed(alerts.choices_now() if "camera" in change else alerts.CHOICES["now"], change, cameras))
             except (ValueError, TypeError, RecursionError):
                 return self.answer(400, {"error": "not a proper change"})
             except OSError as e:

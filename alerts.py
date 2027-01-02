@@ -672,6 +672,8 @@ def process_pending(rid, item, state, configured, budget):
     age, first, (now_first, wanted, works) = now - item["created"], item.get("first", "silent"), sounds(cam)
     if first == "off" and wanted == "off":
         wanted = now_first   # nothing was sent yet, and by now the other notice is the one that should be
+    if first != "loud" and now_first == "loud":
+        wanted = "loud"      # the sound was moved to the first notice after that one had gone out without it
     # Is a plain alert still owed when the AI is late? Only once, and not when the first notice already was enough.
     owed = not item.get("plain") and (first == "off" or wanted == "loud" and first != "loud")
     if wanted == "off" or not owed and age > LATE_TTL:

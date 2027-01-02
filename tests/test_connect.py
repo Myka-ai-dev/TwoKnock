@@ -22,6 +22,27 @@ import connect
 import network
 
 
+# What a real Frigate 0.18.4 wrote after the button was pressed.
+SAVED = """genai:
+  twoknock:
+    provider: openai
+    base_url: %s
+    api_key: none
+    model: twoknock
+    roles:
+      - descriptions
+objects:
+  genai:
+    enabled: true
+    objects:
+      - person
+    prompt: twoknock event {id}
+    send_triggers:
+      tracked_object_end: false
+      after_significant_updates: 4
+"""
+
+
 def free_port():
     import socket
     with socket.socket() as s:
@@ -64,7 +85,7 @@ class Pretend:
                     me.calls.append((self.command, self.path, body))
                     if self.path == "/api/genai/probe": return self.out({"success": me.probe})
                     if self.path == "/api/config/set" and me.mode == "refuses": return self.out({"success": False}, 400)
-                    if self.path == "/api/config/set": me.raw += f"genai:\n  twoknock:\n    base_url: {body['config_data']['genai']['twoknock']['base_url']}\nobjects:\n    prompt: twoknock event {{id}}\n"
+                    if self.path == "/api/config/set": me.raw += SAVED % body["config_data"]["genai"]["twoknock"]["base_url"]
                     if me.mode == "answer lost": return self.close_connection
                     return self.out({"success": True})
                 if self.path in me.more: return self.out(me.more[self.path](body))
@@ -218,6 +239,9 @@ class Connect(Page):
         with mock.patch.object(self.setup, "health", lambda: None): self.assertTrue(until(lambda: self.n.AI_DOWN)); self.assertEqual(self.n.sounds("garage"), ("loud", "loud", False)); self.assertEqual(self.n.sounds("porch"), ("off", "off", False))
         self.assertTrue(until(lambda: self.n.AI)); self.go("forget"); self.assertEqual((self.n.sounds("garage"), self.n.sounds("porch")), (("loud", "loud", False), ("off", "off", False)))
 
+    def test_other_changes_keep_the_choices_of_a_pair(self):
+        pair = {"pair": True, "levels": {"porch": {"first": "off", "ai": "loud"}}}; self.n.CHOICES["now"] = pair; self.call("POST", body={"quiet": "22:00-07:00"}); self.assertEqual(self.n.CHOICES["now"], {**pair, "quiet": "22:00-07:00"})
+
     def test_names_that_lead_elsewhere(self):
         import network, urllib.request
         with mock.patch.object(network, "at_home", lambda ip: False):
@@ -239,6 +263,18 @@ class Connect(Page):
 
 
 class SettingsWin(unittest.TestCase):
+    def test_settings_that_do_not_fit_together(self):
+        for more, fine in (({}, 1), ({"DESCRIBE_HOST": "0.0.0.0", "DESCRIBE_KEY": "k" * 24}, 1), ({"DESCRIBE_HOST": "0.0.0.0"}, 0), ({"DESCRIBE_HOST": "192.168.1.5", "DESCRIBE_KEY": "k" * 24}, 0), ({"DESCRIBE_KEY": "short"}, 0), ({"DESCRIBE_PORT": "7"}, 0),
+                           ({"DESCRIBE_HOST": "192.168.1.5", "DESCRIBE_KEY": "k" * 24, "ALERT_DESCRIBE_URL": "http://192.168.1.5:11436"}, 1)):
+            n, _ = load(**{"ALERT_PAGE": "1", "ALERT_AI": "0", "ALERT_DESCRIBE_URL": "http://127.0.0.1:11436", **more})
+            with mock.patch.dict(os.environ, more): self.assertEqual(not connect.Setup(n).trouble(), bool(fine), more)
+
+    def test_what_counts_as_set_up(self):
+        n, _ = load(ALERT_PAGE="1", ALERT_AI="0", ALERT_DESCRIBE_URL="http://127.0.0.1:11436"); s, good = connect.Setup(n), SAVED % "http://127.0.0.1:11436/v1"
+        self.assertTrue(s.has_ours("mqtt:\n  enabled: false\n" + good + "version: 1\n"))
+        for a, b in (("enabled: true", "enabled: false"), ("- person", "- car"), ("    prompt", "    # prompt"), ("11436", "1"), ("- descriptions", "- chat"), ("objects:\n  genai", "other:\n  genai")): self.assertFalse(s.has_ours(good.replace(a, b, 1)), b)
+        self.assertFalse(s.has_ours(""))
+
     def test_settings_file_decides(self):
         for settings in ({"ALERT_AI": "1", "ALERT_DESCRIBE_URL": "http://127.0.0.1:1"}, {"ALERT_AI": "0"}):   # the second has no ALERT_DESCRIBE_URL
             n, _ = load(ALERT_PAGE="1", **settings); s = connect.Setup(n); s.start(); self.assertEqual(s.shown({}), {"by": "file"}); self.assertIsNone(s.child)
@@ -275,6 +311,15 @@ class Sounds(unittest.TestCase):
             if w.s() >= 5: w.n.CHOICES["now"] = {"levels": {"*": {"first": "loud", "ai": "off"}}}
             return real(*a)
         w.n.process_followups = step; self.assertEqual([p >= 0 for _, p, _ in w.run(400)], [True])
+
+    def test_the_sound_moves_after_the_silent_notice(self):
+        from test_alerts import World
+        for second in ("off", "silent"):
+            w = World(); w.item("a"); real = w.n.process_followups
+            def step(*a):
+                if w.s() >= 5: w.n.CHOICES["now"] = {"levels": {"*": {"first": "loud", "ai": second}}}
+                return real(*a)
+            w.n.process_followups = step; self.assertEqual([p >= 0 for _, p, _ in w.run(400)], [False, True], second)
 
     def test_choices_for_a_pair_without_the_ai(self):
         """Also when the page is off by now, or what was connected can't be read."""
