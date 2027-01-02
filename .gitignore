@@ -11,6 +11,7 @@ credentials/
 state/
 state.json*
 control.json*
+choices.json*
 *.damaged
 # pictures and video
 *.jpg

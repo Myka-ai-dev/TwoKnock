@@ -159,8 +159,12 @@ class TwoSteps(unittest.TestCase):
         w = World(ALERT_AI_WAIT_SECONDS="30"); w.item("a"); s = w.run(400)
         self.assertEqual(len(s), 2); self.assertTrue(30 <= s[1][0] <= 40, s)
 
-    def test_text_after_the_wait_is_not_sent_again(self):
-        w = World(); w.item("a"); w.text = lambda s, e: "A person walks." if s > 120 else None
+    def test_text_after_the_wait_follows_without_a_sound(self):
+        w = World(); w.item("a"); w.text = lambda s, e: "A person walks." if s > 200 else None; s = w.run(900)
+        self.assertEqual([x[2] for x in s], [False, False, True]); self.assertEqual([x[1] < 0 for x in s], [True, False, True])
+
+    def test_text_long_after_the_wait_is_not_sent(self):
+        w = World(); w.item("a"); w.text = lambda s, e: "A person walks." if s > 400 else None
         self.assertEqual([x[2] for x in w.run(900)], [False, False])
 
     def test_ai_off_gives_one_loud_alert(self):

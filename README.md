@@ -11,6 +11,8 @@ When [Frigate](https://frigate.video) sees a person, you get two knocks:
 
 The AI part is optional. Without it you get one loud alert with a snapshot.
 
+Want it the other way round? The **launcher**, a small settings page, lets you choose loud, silent or off for each kind of alert and each camera.
+
 > **Please read this first**
 >
 > - This is a hobby project, **not a security system** and not a substitute for an alarm. Alerts can be late or missing: Frigate, your network, your phone, Pushover or this program can fail.
@@ -24,6 +26,7 @@ The AI part is optional. Without it you get one loud alert with a snapshot.
 | --- | --- |
 | `alerts.py` | Watches Frigate and sends the alerts. Python only, nothing to install. |
 | `describe.py` | Optional. Makes the AI descriptions with a vision model of your choice. |
+| `launcher.py`, `launcher.html` | Optional. The page that sets what is loud, silent or off. |
 | `common.py` | Settings and checks that both use. |
 | `settings.env.example` | Example settings with invented camera names. |
 | `examples/` | The Frigate settings for the AI part, and two systemd service files. |
@@ -72,6 +75,19 @@ On its very first start, TwoKnock may also alert about people seen in the last 5
 
 To keep it running, see `examples/twoknock-alerts.service`. It runs as its own user with few rights.
 
+## Choose what is loud: the launcher (optional)
+
+Set `ALERT_PAGE=1`, restart `alerts.py` and open `http://127.0.0.1:8095` on the same machine. You can choose:
+
+- **Loud, silent or off** for four kinds of alert: the first notice, the AI description, a camera that stops and a camera that is back
+- the same for all cameras, or different for one camera
+- how long to wait for the AI description
+- quiet hours, when everything arrives silently
+
+A choice counts within seconds, without a restart. Choices are saved in the `state` folder and win over `settings.env`. Delete `choices.json` there and restart to go back. The page tells you when your choices leave a camera without any sound for a person.
+
+**To open it from your phone**, set `ALERT_PAGE_HOST` to an address of this machine and `ALERT_PAGE_KEY` to a long password. The browser asks for it; any user name is fine. It travels unencrypted, so use it on a network you trust, or put the page behind something that adds https. Never open it to the internet.
+
 ## Set up the AI descriptions (optional)
 
 1. Start your vision model server.
@@ -110,7 +126,10 @@ Settings are environment variables. `1` means on and `0` means off. A wrong valu
 | `PUSHOVER_TOKEN` or `PUSHOVER_TOKEN_FILE` | needed | Your Pushover application token, or a file that holds it. |
 | `PUSHOVER_USER` or `PUSHOVER_USER_FILE` | needed | Your Pushover user key, or a file that holds it. |
 | `ALERT_AI` | `0` | `1`: quiet notice first, loud description after it. `0`: one loud alert. |
-| `ALERT_AI_WAIT_SECONDS` | `90` | How long to wait for the description before the loud plain alert (10 to 1200). |
+| `ALERT_AI_WAIT_SECONDS` | `90` | How long to wait for the description before the loud plain alert (10 to 1200). A description that comes up to 5 minutes later still follows, silently. |
+| `ALERT_PAGE` | `0` | `1`: turn on the launcher page. |
+| `ALERT_PAGE_HOST`, `ALERT_PAGE_PORT` | `127.0.0.1`, `8095` | Where the page listens. Anything but this machine needs `ALERT_PAGE_KEY`. |
+| `ALERT_PAGE_KEY` or `ALERT_PAGE_KEY_FILE` | none | Password for the page, at least 12 characters. |
 | `ALERT_DESCRIBE_URL` | `http://127.0.0.1:11436` | Where `alerts.py` finds `describe.py` (with your `DESCRIBE_PORT`). Set it to nothing if something else writes the descriptions. |
 | `ALERT_TIME_ZONE` | `UTC` | For the time in alerts and for quiet hours, such as `Europe/London`. |
 | `ALERT_TIME_FORMAT` | `%H:%M` | How the time looks. `%I:%M %p` gives 09:30 PM. |

@@ -4,6 +4,7 @@
 Step 1: a quiet notice with a snapshot as soon as Frigate reports a person.
 Step 2: a loud one with the AI description, or a loud plain one when the description is late.
 With ALERT_AI=0 there is one loud notice and no second step.
+With ALERT_PAGE=1 a small web page changes what is loud, silent or off; see launcher.py.
 
   alerts.py          run forever
   alerts.py --test   send one test alert and exit
@@ -35,7 +36,14 @@ OFFLINE_AFTER = common.number("CAMERA_OFFLINE_SECONDS", 180, 0, 86400)   # 0: no
 MUTED = common.names("ALERT_MUTED_CAMERAS")
 REQUIRE_ZONE = common.switch("ALERT_REQUIRE_ZONE")
 AI = common.switch("ALERT_AI")
-AI_WAIT = common.number("ALERT_AI_WAIT_SECONDS", 90, 10, 1200)
+AI_WAIT = common.number("ALERT_AI_WAIT_SECONDS", 90, *common.WAIT_RANGE)
+PAGE = common.switch("ALERT_PAGE")
+PAGE_HOST, PAGE_PORT = common.text("ALERT_PAGE_HOST", "127.0.0.1"), common.number("ALERT_PAGE_PORT", 8095, 1, 65535)
+PAGE_KEY = common.secret("ALERT_PAGE_KEY")
+if PAGE and not common.is_loopback(PAGE_HOST) and not PAGE_KEY:
+    common.fail("ALERT_PAGE_HOST is not this machine only, so ALERT_PAGE_KEY is needed")
+if PAGE_KEY and len(PAGE_KEY) < 12:
+    common.fail("ALERT_PAGE_KEY must have at least 12 characters")
 CONTROL_URL = common.address("ALERT_CONTROL_URL")
 # describe.py on this machine. Set it to nothing when the descriptions come from somewhere else.
 DESCRIBE_URL = common.address("ALERT_DESCRIBE_URL", f"http://127.0.0.1:{common.number('DESCRIBE_PORT', 11436, 1, 65535)}")
@@ -69,11 +77,13 @@ ZONES_EVERY = 5       # seconds between readings of the zones; they rarely chang
 PASS_BUDGET = 20      # follow-ups never hold up new alerts longer than about this
 FOLLOWUP_TTL = 1800   # a quiet notice still owes its loud one; keep trying this long (Frigate or Pushover outage)
 CONTROL_GRACE = 60    # wait this long for the feed, then go by its last known settings
+LATE_TTL = 300        # an AI text may still follow, silently, this long after the plain alert
 QUIET_PRIORITY = -1   # Pushover: shown without a sound
 EVENT_ID = re.compile(r"[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+\Z")
 STATE_DIR = os.environ.get("STATE_DIRECTORY") or "state"   # systemd sets STATE_DIRECTORY
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 CONTROL_FILE = os.path.join(STATE_DIR, "control.json")
+CHOICES_FILE = os.path.join(STATE_DIR, "choices.json")
 
 
 def quiet_hours(value):
@@ -88,6 +98,39 @@ def quiet_hours(value):
 
 
 QUIET = quiet_hours(common.text("ALERT_QUIET_HOURS"))
+
+
+# What is loud, silent or off. Without the settings page nothing is ever chosen and the normal levels count.
+NORMAL = {"first": "silent" if AI else "loud", "ai": "loud", "offline": "loud", "online": "loud"}
+CHOICES = {"now": common.read_choices(None)}   # replaced as a whole by launcher.py, never changed in place
+
+
+def level(cam, kind):
+    levels = CHOICES["now"]["levels"]
+    return levels.get(cam, {}).get(kind) or levels.get("*", {}).get(kind) or NORMAL[kind]
+
+
+def ai_wait():
+    return CHOICES["now"].get("wait", AI_WAIT)
+
+
+def load_choices():
+    try:
+        with open(CHOICES_FILE) as f:
+            CHOICES["now"] = common.read_choices(json.load(f))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"the choices from the settings page can't be read ({type(e).__name__}); using the normal settings")
+
+
+def save_choices(new):
+    """Raises when it can't be saved: then nothing changes."""
+    new, tmp = common.read_choices(new), CHOICES_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(new, f)
+    os.replace(tmp, CHOICES_FILE)
+    CHOICES["now"] = new
 
 
 def log(msg):
@@ -111,14 +154,21 @@ def words(name, **values):
 
 
 def in_quiet_hours(now):
-    if not QUIET:
+    chosen = CHOICES["now"].get("quiet")
+    hours = QUIET if chosen is None else quiet_hours(chosen)
+    if not hours:
         return False
-    (start, end), t = QUIET, now.time()
+    (start, end), t = hours, now.time()
     return (start <= t < end) if start <= end else (t >= start or t < end)
 
 
 def loud_priority():
     return QUIET_PRIORITY if in_quiet_hours(datetime.fromtimestamp(time.time(), TZ)) else 0
+
+
+def priority_of(wanted):
+    """Quiet hours make everything silent."""
+    return loud_priority() if wanted == "loud" else QUIET_PRIORITY
 
 
 def pushover(title, message, image=None, priority=0, url=None):
@@ -447,17 +497,23 @@ def process(items, state, retry_at, configured):
         if now < retry_at.get(cam, 0):
             continue
         else:
-            # Quiet when a loud follow-up (or its loud fallback) will come; loud otherwise.
-            follow = AI and any(isinstance(v, str) and EVENT_ID.fullmatch(v)
-                                for v in ((group[0].get("data") or {}).get("detections") or []))
-            result = send_review(group[0], priority=QUIET_PRIORITY if follow else None)
+            # Normally quiet when a loud follow-up (or its loud fallback) will come; loud otherwise.
+            first, second = level(cam, "first"), level(cam, "ai") if AI else "off"
+            follow = second != "off" and any(isinstance(v, str) and EVENT_ID.fullmatch(v)
+                                             for v in ((group[0].get("data") or {}).get("detections") or []))
+            if not follow and second != "off":  # no AI text can come: the one alert takes its place too
+                first = min(first, second, key=common.LEVELS.index)
+            if first == "off":
+                result = "sent" if follow else "off"
+            else:
+                result = send_review(group[0], priority=priority_of(first))
             if result == "unsure" and not follow:
                 if group[0]["id"] not in state.get("unsure", []):  # once more, in 30 s; then it counts as sent
                     state["unsure"] = (state.get("unsure", []) + [group[0]["id"]])[-20:]
                     retry_at[cam] = now + 30
                     continue
             if result in ("sent", "unsure") and follow:  # the loud one follows either way
-                queue_followup(group[0], state, now)
+                queue_followup(group[0], state, now, first)
         if result == "retry":
             retry_at[cam] = now + 30
             continue
@@ -477,7 +533,7 @@ def process(items, state, retry_at, configured):
 
 # --- step 2: the loud follow-up --------------------------------------------------------------------------------------
 
-def queue_followup(item, state, now):
+def queue_followup(item, state, now, first="silent"):
     data = item.get("data") or {}
     ids = [v for v in (data.get("detections") or []) if isinstance(v, str) and EVENT_ID.fullmatch(v)][:4]
     if not ids:
@@ -489,10 +545,10 @@ def queue_followup(item, state, now):
     # An unfinished follow-up of the same camera is kept: its first notice was quiet, so replacing it would mean that
     # alert never makes a sound.
     state["pending"][item["id"]] = {"camera": item["camera"], "events": ids, "created": now, "next_check": now,
-                                    "review": review}
+                                    "review": review, "first": first}
 
 
-def send_followup(item, description):
+def send_followup(item, description, wanted="loud"):
     review, cam = item["review"], item["camera"]
     stop = recheck(cam)
     if stop:
@@ -502,8 +558,8 @@ def send_followup(item, description):
     if stop:
         return stop
     values = dict(details(review), description=description)
-    result = pushover(words("AI_TITLE", **values), words("AI_TEXT", **values), img, loud_priority(), LINK or None)
-    log(f"AI follow-up {cam}: {result} (snapshot {'yes' if img else 'no'})")
+    result = pushover(words("AI_TITLE", **values), words("AI_TEXT", **values), img, priority_of(wanted), LINK or None)
+    log(f"AI follow-up {cam}: {result} ({wanted}, snapshot {'yes' if img else 'no'})")
     return result
 
 
@@ -580,7 +636,13 @@ def process_pending(rid, item, state, configured, budget):
         return True, budget
     if now < item.get("next_check", 0):
         return False, budget
-    due = not AI or now - item["created"] >= AI_WAIT
+    age, first, wanted = now - item["created"], item.get("first", "silent"), level(cam, "ai")
+    # Is a plain alert still owed when the AI is late? Only once, and not when the first notice already was enough.
+    owed = not item.get("plain") and (first == "off" or wanted == "loud" and first != "loud")
+    if wanted == "off" or not owed and age > LATE_TTL:
+        del pending[rid]
+        return True, budget
+    due = owed and (not AI or age >= ai_wait())
     if not due and not item.get("description") and budget <= 0:
         return False, budget  # no lookups left this round; it keeps its place in the queue
     # The zone check already passed when this was queued. Here it only narrows the events to those in the zone;
@@ -599,14 +661,18 @@ def process_pending(rid, item, state, configured, budget):
     if not description and not due:
         return True, budget
     if description:
-        result = send_followup(item, description)
+        result = send_followup(item, description, "silent" if item.get("plain") else wanted)
     else:
-        result = send_review(item["review"], item.get("image_event"))
-        log(f"AI follow-up {cam}: no description in time, loud fallback {result}")
+        result = send_review(item["review"], item.get("image_event"), priority_of(wanted))
+        log(f"AI follow-up {cam}: no description in time, {wanted} fallback {result}")
     # "unsure" is tried once more, not for half an hour: a second sound is better than none, sixty are not.
     if result == "retry" or result == "unsure" and not item.get("unsure"):
         item["unsure"] = item.get("unsure") or result == "unsure"
         item["next_check"] = time.time() + 30
+        return True, budget
+    if not description and AI and result in ("sent", "unsure"):
+        item["plain"] = True  # the AI text may still follow, without a sound
+        item.pop("unsure", None)
         return True, budget
     del pending[rid]
     return True, budget
@@ -631,17 +697,21 @@ def check_cameras(state):
         values = {"camera": pretty(cam), "time": datetime.now(TZ).strftime(TIME_FORMAT)}
         if fps > 0:
             if st["alerted"] and recheck(cam) is None:
-                if pushover(words("ONLINE_TITLE", **values), words("ONLINE_TEXT", **values)) == "retry":
+                wanted = level(cam, "online")
+                if wanted != "off" and pushover(words("ONLINE_TITLE", **values), words("ONLINE_TEXT", **values),
+                                                priority=priority_of(wanted)) == "retry":
                     continue
-                log(f"camera {cam} back online")
+                log(f"camera {cam} back online ({wanted})")
             st.update(down_since=None, alerted=False)
         else:
             st["down_since"] = st["down_since"] or now
             # Paused or muted: keep tracking, and tell the owner once the pause or mute is over.
             if not st["alerted"] and now - st["down_since"] >= OFFLINE_AFTER and recheck(cam) is None:
-                if pushover(words("OFFLINE_TITLE", **values), words("OFFLINE_TEXT", **values)) != "retry":
+                wanted = level(cam, "offline")
+                if wanted == "off" or pushover(words("OFFLINE_TITLE", **values), words("OFFLINE_TEXT", **values),
+                                               priority=priority_of(wanted)) != "retry":
                     st["alerted"] = True
-                    log(f"camera {cam} offline")
+                    log(f"camera {cam} offline ({wanted})")
 
 
 # --- running ---------------------------------------------------------------------------------------------------------
@@ -650,6 +720,10 @@ def run():
     state, retry_at, cam_state = load_state(), {}, {}
     next_cam_check, zones, zones_at = 0, None if REQUIRE_ZONE else {}, 0
     load_control()
+    load_choices()
+    if PAGE:
+        import launcher
+        launcher.start(sys.modules[__name__])
     log(f"started: AI follow-up {'on' if AI else 'off'}, pause/mute feed {'on' if CONTROL_URL else 'off'}, "
         f"cooldown {COOLDOWN}s")
     while True:

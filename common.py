@@ -100,6 +100,28 @@ def json_object(name):
     return value
 
 
+KINDS = ("first", "ai", "offline", "online")
+LEVELS = ("loud", "silent", "off")
+WAIT_RANGE = (10, 1200)
+HOURS = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def read_choices(d):
+    """A checked copy of the choices made on the settings page. Only what was really chosen is in it; anything odd is left
+    out, so that the normal setting counts. "*" in levels stands for every camera without a choice of its own."""
+    d, clean = d if isinstance(d, dict) else {}, {"levels": {}}
+    wait, quiet, levels = d.get("wait"), d.get("quiet"), d.get("levels")
+    if isinstance(wait, int) and not isinstance(wait, bool) and WAIT_RANGE[0] <= wait <= WAIT_RANGE[1]:
+        clean["wait"] = wait
+    if isinstance(quiet, str) and (not quiet or HOURS.fullmatch(quiet) and quiet[:5] != quiet[6:]):   # "": no quiet hours
+        clean["quiet"] = quiet
+    for cam, row in (levels if isinstance(levels, dict) else {}).items():
+        row = {k: v for k, v in (row if isinstance(row, dict) else {}).items() if k in KINDS and v in LEVELS}
+        if isinstance(cam, str) and row:
+            clean["levels"][cam] = row
+    return clean
+
+
 def read_control(d):
     """Checks a whole answer of the pause/mute/privacy feed before any of it is used. Raises when it is not a proper one."""
     until, muted, privacy = d.get("paused_until"), d.get("muted"), d.get("privacy")
