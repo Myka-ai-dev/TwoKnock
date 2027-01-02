@@ -71,13 +71,27 @@ class TlsConnection(http.client.HTTPSConnection):
         self.sock.deadline = deadline
 
 
+def dial(address, timeout=None, source_address=None):
+    """Looks the name up once, and only connects to what it then checked. A name can lead somewhere else the next time."""
+    found, problem = socket.getaddrinfo(*address, type=socket.SOCK_STREAM), OSError("No address")
+    if not all(at_home(row[4][0]) for row in found):
+        raise NotAtHome("Not a private address")
+    for family, kind, protocol, _, place in found:
+        sock = socket.socket(family, kind, protocol)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(place)
+            return sock
+        except OSError as e:
+            problem = e
+            sock.close()
+    raise problem
+
+
 class AtHome:
-    """Checks the address that was really reached, before anything is sent: a name can lead somewhere else the next time."""
-    def connect(self):
-        super().connect()
-        if not at_home(self.sock.getpeername()[0]):
-            self.close()
-            raise NotAtHome("Not a private address")
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+        self._create_connection = dial   # http.client connects with this, and checks a certificate against the name as usual
 
 
 class PlainAtHome(AtHome, PlainConnection):

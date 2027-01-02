@@ -78,7 +78,7 @@ async function ask(change, where = 'choices') {
 async function save(change) {
   if (busy) return; const at = document.activeElement && document.activeElement.id;
   busy = true; draw(); $('said').textContent = 'Saving…';
-  try { now = await ask(change); $('said').textContent = 'Saved'; }
+  try { now = await ask(change); if (resting) home(now); $('said').textContent = 'Saved'; }
   catch (e) { $('said').textContent = e instanceof TypeError ? 'TwoKnock isn’t answering. Nothing was changed.' : e.message; }
   busy = false; draw(); if (at && $(at)) $(at).focus();
 }
@@ -103,7 +103,7 @@ function home(d) {
   if (b.by === 'file') { step(says('Set up in the settings file.')); resting = true; return; }
   if (b.by === 'none') { step(says('Let an AI that runs at home say what it sees, such as “A person in a red top walks up the driveway.” TwoKnock can look for it.'), row(act('Connect your AI', find, true))); resting = true; return; }
   const going = b.works && ['ready', 'down', 'restarting'].includes(b.frigate), ready = b.up && !going && (b.frigate === 'empty' || b.frigate === 'saved');
-  const words = going ? 'Descriptions come from ' + b.model + '.' : !b.up ? b.model + ' is connected. The AI part is starting…' : {
+  const words = b.broken && !b.up ? b.model + ' is connected, but the AI part can’t start. What TwoKnock logs says why.' : going ? 'Descriptions come from ' + b.model + '.' : !b.up ? b.model + ' is connected. The AI part is starting…' : {
     ready: b.model + ' is connected. It starts with the next person Frigate sees. Until then you get one alert, as before.',
     empty: b.model + ' is connected. One more step: Frigate has to ask it for descriptions.',
     restarting: 'Frigate is restarting. This takes about a minute. If it doesn’t come back, start it the way you usually do.',

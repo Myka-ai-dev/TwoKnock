@@ -64,7 +64,7 @@ class Pretend:
                     me.calls.append((self.command, self.path, body))
                     if self.path == "/api/genai/probe": return self.out({"success": me.probe})
                     if self.path == "/api/config/set" and me.mode == "refuses": return self.out({"success": False}, 400)
-                    if self.path == "/api/config/set": me.raw += "genai:\n  twoknock:\nobjects:\n    prompt: twoknock event {id}\n"
+                    if self.path == "/api/config/set": me.raw += f"genai:\n  twoknock:\n    base_url: {body['config_data']['genai']['twoknock']['base_url']}\nobjects:\n    prompt: twoknock event {{id}}\n"
                     if me.mode == "answer lost": return self.close_connection
                     return self.out({"success": True})
                 if self.path in me.more: return self.out(me.more[self.path](body))
@@ -198,7 +198,7 @@ class Connect(Page):
             self.ai.config = config; self.assertEqual(self.see()["frigate"], "other"); self.go("frigate", 409)
         self.assertEqual({c[1] for c in self.ai.calls}, {"/api/genai/probe"}); self.ai.config = {**start, "genai": {"chat": {"roles": ["chat"]}}}; self.assertEqual(self.see()["frigate"], "other")
         self.ai.config, plain = start, self.ai.raw
-        for more in ("objects:\n  genai:\n    enabled: false\n    prompt: Mine\n", "review: {genai: {enabled: true}}\n"):
+        for more in ("objects:\n  genai:\n    enabled: false\n    prompt: Mine\n", "review: {genai: {enabled: true}}\n", "x:\n  # prompt: twoknock event {id}\n  genai:\n"):
             self.ai.raw = plain + more; self.assertEqual(self.see()["frigate"], "other"); self.go("frigate", 409)
         self.ai.raw = ""; self.assertEqual(self.see()["frigate"], "down"); self.go("frigate", 409); self.assertEqual({c[1] for c in self.ai.calls}, {"/api/genai/probe"})
         self.ai.raw = plain; self.ai.calls.clear(); self.assertEqual(self.see()["frigate"], "empty")
@@ -257,7 +257,7 @@ class Sounds(unittest.TestCase):
     def go(self, choices, change, at=5, down=False, text=None):
         from test_alerts import World
         w = World(ALERT_AI="0"); w.item("a"); w.text = lambda s, e: text
-        (Path(w.dir) / "choices.json").write_text(json.dumps({"levels": choices})); n = w.n; n.MANAGED = n.AI = True
+        (Path(w.dir) / "choices.json").write_text(json.dumps({"pair": True, "levels": choices})); n = w.n; n.MANAGED = n.AI = True
         real = n.process_followups
         def step(*a):
             if w.s() >= at: n.AI, n.AI_DOWN = change, down
@@ -268,11 +268,30 @@ class Sounds(unittest.TestCase):
         for choices, want in (({}, ["silent", "loud"]), ({"*": {"first": "off"}}, ["loud"]), ({"*": {"first": "off", "ai": "off"}}, []), ({"*": {"first": "silent", "ai": "silent"}}, ["silent"])):
             self.assertEqual([p for p, _ in self.go(choices, False, down=True)], want, choices)
 
+    def test_the_sound_moves_to_the_other_notice(self):
+        from test_alerts import World
+        w = World(); w.item("a"); (Path(w.dir) / "choices.json").write_text(json.dumps({"levels": {"*": {"first": "off", "ai": "loud"}}})); real = w.n.process_followups
+        def step(*a):
+            if w.s() >= 5: w.n.CHOICES["now"] = {"levels": {"*": {"first": "loud", "ai": "off"}}}
+            return real(*a)
+        w.n.process_followups = step; self.assertEqual([p >= 0 for _, p, _ in w.run(400)], [True])
+
+    def test_choices_for_a_pair_without_the_ai(self):
+        """Also when the page is off by now, or what was connected can't be read."""
+        from test_alerts import World
+        for levels, want in (({"first": "silent", "ai": "loud"}, ["loud"]), ({"first": "off"}, ["loud"]), ({"first": "silent", "ai": "silent"}, ["silent"]), ({"first": "off", "ai": "off"}, [])):
+            w = World(ALERT_AI="0"); w.item("a"); (Path(w.dir) / "choices.json").write_text(json.dumps({"pair": True, "levels": {"*": levels}})); self.assertEqual(["loud" if p >= 0 else "silent" for _, p, _ in w.run(400)], want)
+
+    def test_old_choices_when_the_ai_starts(self):
+        n, _ = load(ALERT_AI="0"); n.CHOICES["now"] = {"levels": {"a": {"first": "loud", "ai": "off"}, "b": {"first": "silent"}, "c": {"first": "off"}, "d": {"ai": "off"}}}; n.MANAGED = n.AI = True
+        self.assertEqual([n.sounds(c)[:2] for c in "abcd"], [("silent", "loud"), ("silent", "silent"), ("off", "off"), ("silent", "loud")])
+        n.AI, n.AI_DOWN = False, False; self.assertEqual([n.sounds(c)[0] for c in "abcd"], ["loud", "silent", "off", "loud"])
+
     def test_begins_and_ends(self):
         for first in common.LEVELS:
-            rows = connect.begins({"*": {"first": first, "offline": "off"}, "porch": {"online": "off"}}); self.assertEqual(rows["*"]["ai"], first); self.assertEqual(rows["*"]["offline"], "off")
-            self.assertEqual(connect.ends(rows)["*"], {"first": first, "offline": "off"})
-        self.assertEqual(connect.ends({"*": {"first": "off"}, "porch": {"ai": "silent"}, "gate": {"online": "off"}}), {"*": {"first": "loud"}, "porch": {"first": "silent"}, "gate": {"online": "off"}})
+            rows = common.for_pair({"*": {"first": first, "offline": "off"}, "porch": {"online": "off"}}); self.assertEqual(rows["*"]["ai"], first); self.assertEqual(rows["*"]["offline"], "off")
+            self.assertEqual(common.for_one(rows)["*"], {"first": first, "offline": "off"})
+        self.assertEqual(common.for_one({"*": {"first": "off"}, "porch": {"ai": "silent"}, "gate": {"online": "off"}}), {"*": {"first": "loud"}, "porch": {"first": "silent"}, "gate": {"online": "off"}})
 
 
 if __name__ == "__main__":

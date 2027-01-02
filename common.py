@@ -111,6 +111,8 @@ def read_choices(d):
     out, so that the normal setting counts. "*" in levels stands for every camera without a choice of its own."""
     d, clean = d if isinstance(d, dict) else {}, {"levels": {}}
     wait, quiet, levels = d.get("wait"), d.get("quiet"), d.get("levels")
+    if d.get("pair") is True:   # made while an AI from the page was connected; see for_pair
+        clean["pair"] = True
     if isinstance(wait, int) and not isinstance(wait, bool) and WAIT_RANGE[0] <= wait <= WAIT_RANGE[1]:
         clean["wait"] = wait
     if isinstance(quiet, str) and (not quiet or HOURS.fullmatch(quiet) and quiet[:5] != quiet[6:]):   # "": no quiet hours
@@ -120,6 +122,26 @@ def read_choices(d):
         if isinstance(cam, str) and row:
             clean["levels"][cam] = row
     return clean
+
+
+def for_pair(levels):
+    """Choices made for one alert, read for a first notice plus an AI text: together they are as loud as the one was."""
+    new = {cam: {k: v for k, v in row.items() if k not in ("first", "ai")} for cam, row in levels.items()}
+    for cam, row in levels.items():
+        if "first" in row:
+            new[cam].update({"first": "silent" if row["first"] == "loud" else row["first"], "ai": row["first"]})
+    return {cam: row for cam, row in new.items() if row}
+
+
+def for_one(levels):
+    """The other way round, when there is no AI: the one alert is as loud as the louder of the two."""
+    new = {cam: {k: v for k, v in row.items() if k != "ai"} for cam, row in levels.items()}
+    everyone = {"first": "silent", "ai": "loud", **levels.get("*", {})}
+    for cam, row in levels.items():
+        if "first" in row or "ai" in row:
+            both = {**everyone, **row}
+            new[cam]["first"] = min(both["first"], both["ai"], key=LEVELS.index)
+    return new
 
 
 def read_control(d):

@@ -118,8 +118,17 @@ CHOICES = {"now": common.read_choices(None)}   # replaced as a whole by launcher
 MANAGED, AI_DOWN, SOUND = False, False, threading.RLock()
 
 
+def choices_now():
+    """The choices, read for what works now. An AI from the page can come and go; no alert may lose its sound by that."""
+    with SOUND:
+        now = CHOICES["now"]
+        if MANAGED and (AI or AI_DOWN):
+            return now if now.get("pair") else {**now, "pair": True, "levels": common.for_pair(now["levels"])}
+        return {**{k: v for k, v in now.items() if k != "pair"}, "levels": common.for_one(now["levels"])} if now.get("pair") and not AI else now
+
+
 def level(cam, kind):
-    levels = CHOICES["now"]["levels"]
+    levels = choices_now()["levels"]
     return levels.get(cam, {}).get(kind) or levels.get("*", {}).get(kind) or ("silent" if kind == "first" and (AI or AI_DOWN) else "loud")
 
 
@@ -660,7 +669,9 @@ def process_pending(rid, item, state, configured, budget):
         return True, budget
     if now < item.get("next_check", 0):
         return False, budget
-    age, first, (_, wanted, works) = now - item["created"], item.get("first", "silent"), sounds(cam)
+    age, first, (now_first, wanted, works) = now - item["created"], item.get("first", "silent"), sounds(cam)
+    if first == "off" and wanted == "off":
+        wanted = now_first   # nothing was sent yet, and by now the other notice is the one that should be
     # Is a plain alert still owed when the AI is late? Only once, and not when the first notice already was enough.
     owed = not item.get("plain") and (first == "off" or wanted == "loud" and first != "loud")
     if wanted == "off" or not owed and age > LATE_TTL:

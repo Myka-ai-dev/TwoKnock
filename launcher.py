@@ -17,6 +17,7 @@ import connect
 
 PAGE = Path(__file__).resolve().with_name("launcher.html")
 LIMIT = 2048   # bytes in one change
+SAVING = threading.Lock()
 AI_STEPS = {"/ai/find": set(), "/ai/look": {"address", "key"}, "/ai/connect": {"address", "key", "model"}, "/ai/cancel": {"id"},
             "/ai/forget": set(), "/ai/frigate": set()}
 
@@ -149,8 +150,8 @@ def handler(alerts, setup):
                 cameras = (self.frigate() or {}).get("cameras") if isinstance(change, dict) and change.get("camera", "*") != "*" else []
                 if cameras is None:
                     return self.answer(503, {"error": "Frigate is not answering. Try again."})
-                with connect.SAVING:
-                    alerts.save_choices(changed(alerts.CHOICES["now"], change, cameras))
+                with SAVING:
+                    alerts.save_choices(changed(alerts.choices_now(), change, cameras))
             except (ValueError, TypeError, RecursionError):
                 return self.answer(400, {"error": "not a proper change"})
             except OSError as e:

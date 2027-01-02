@@ -42,7 +42,6 @@ QUESTION = "What colour is this picture? Answer with one word: red, green, blue 
 NO_THINKING = ({}, {"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}})
 NOT_FOR_THIS = re.compile("embed|rerank|whisper|(^|[/_-])bge-|tts", re.I)
 PROMPT = "twoknock event {id}"
-SAVING = threading.Lock()            # one change of the choices at a time, from the page or from here
 
 
 class Failed(Exception):
@@ -90,9 +89,6 @@ class Server:
         link = network.TlsAtHome(self.parts.hostname, self.port, timeout=min(lasts, 5), context=network.TLS) if tls \
             else network.PlainAtHome(self.parts.hostname, self.port, timeout=min(lasts, 5))
         try:
-            # Once before, so that nothing outside is contacted, and once more with the address that was really reached.
-            if not all(network.at_home(row[4][0]) for row in socket.getaddrinfo(self.parts.hostname, self.port, type=socket.SOCK_STREAM)):
-                raise network.NotAtHome
             end = time.monotonic() + lasts
             link.connect()
             self.sock = link.sock   # the answer keeps using it after the connection let go of it
@@ -214,26 +210,6 @@ def look_test(server, model, own):
     raise Failed("This model thinks too long before it answers. Pick one without “thinking”.")
 
 
-def begins(levels):
-    """The choices once the AI takes over the sound: what was chosen for the one alert now counts for the pair."""
-    new = {cam: {k: v for k, v in row.items() if k not in ("first", "ai")} for cam, row in levels.items()}
-    for cam, row in levels.items():
-        if "first" in row:
-            new[cam].update({"first": "silent" if row["first"] == "loud" else row["first"], "ai": row["first"]})
-    return new
-
-
-def ends(levels):
-    """The other way round, when the AI is taken away: the one alert gets the louder of the two."""
-    new = {cam: {k: v for k, v in row.items() if k != "ai"} for cam, row in levels.items()}
-    everyone = {"first": "silent", "ai": "loud", **levels.get("*", {})}
-    for cam, row in levels.items():
-        if "first" in row or "ai" in row:
-            both = {**everyone, **row}
-            new[cam]["first"] = min(both["first"], both["ai"], key=common.LEVELS.index)
-    return new
-
-
 class Setup:
     """What the page sees, and describe.py as a helper of alerts.py."""
     def __init__(self, alerts):
@@ -241,6 +217,7 @@ class Setup:
         self.fixed = bool(alerts.AI or common.text("VISION_URL") or not alerts.DESCRIBE_URL)   # the settings decide
         self.lock, self.wake = threading.Lock(), threading.Event()
         self.kept, self.child, self.born, self.trying, self.last, self.restarted, self.tries = None, None, 0, None, None, 0, 0
+        self.ready, self.failures = threading.Event(), 0   # of describe.py
         self.frigate_busy, self.up, self.closing = threading.Lock(), False, False
 
     # --- what is kept ---
@@ -263,12 +240,6 @@ class Setup:
         works = bool(self.kept and self.kept["works"])
         with self.alerts.SOUND:
             self.alerts.AI, self.alerts.AI_DOWN = works and self.up, works and not self.up
-
-    def choose(self, change):
-        now = self.alerts.CHOICES["now"]
-        new = {**now, "levels": {cam: row for cam, row in change(now["levels"]).items() if row}}
-        if new != now:
-            self.alerts.save_choices(new)
 
     @staticmethod
     def checked(d):
@@ -312,20 +283,30 @@ class Setup:
         with self.lock:
             if self.kept and not self.running() and time.monotonic() - self.born > 2 * TICK:
                 self.born = time.monotonic()
-                self.child = subprocess.Popen([sys.executable, "-B", str(PROGRAM)], stdin=subprocess.PIPE, env=self.environment())
+                if self.child:   # it ended by itself
+                    self.failures = 0 if self.ready.is_set() else self.failures + 1
+                self.ready = threading.Event()
+                self.child = subprocess.Popen([sys.executable, "-B", str(PROGRAM)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.environment())
+                threading.Thread(target=self.relay, args=(self.child, self.ready), daemon=True).start()
             child, kept = self.child, self.kept
-        counts = self.health() if kept and self.running() else None
+        counts = self.health() if kept and self.running() and self.ready.is_set() else None   # not before it has the port: the request holds a key
         with self.lock:
             if kept is not self.kept or child is not self.child:
                 return   # changed in the meantime; the next look counts
             self.up = counts is not None
             if self.up and not kept["works"] and counts.get("delivered"):
-                with SAVING, self.alerts.SOUND:
-                    self.keep({**kept, "works": True})   # first this: if the rest fails, alerts only get louder
-                    self.choose(begins)
-                    self.sound()
+                self.keep({**kept, "works": True})
                 self.alerts.log("Frigate got its first AI description: from now on the description is the loud alert")
             self.sound()
+
+    @staticmethod
+    def relay(child, ready):
+        """Passes on what describe.py logs, and notices that it is ready."""
+        with child.stdout:
+            for line in child.stdout:
+                if line.startswith(b'{"ready": true'):
+                    ready.set()
+                print(line.decode("utf-8", "replace"), end="", flush=True)
 
     def running(self):
         return self.child is not None and self.child.poll() is None
@@ -343,6 +324,7 @@ class Setup:
 
     def end_child(self):
         child, self.child, self.born, self.up = self.child, None, -1000, False
+        self.failures = 0
         self.sound()
         if child:
             child.stdin.close()
@@ -396,6 +378,8 @@ class Setup:
         if not importlib.util.find_spec("PIL"):
             raise Failed("The AI part needs the add-on Pillow on the computer TwoKnock runs on. "
                          "The README says how to add it. Restart TwoKnock after that.")
+        if self.alerts.DESCRIBE_KEY and len(self.alerts.DESCRIBE_KEY) < 24:
+            raise Failed("There is a problem in the settings file: DESCRIBE_KEY must be at least 24 characters.")
         if not isinstance(model, str) or not 0 < len(model) <= 300 or not model.isprintable():
             raise Failed("Pick a model.")
         server = Server(address, key)
@@ -417,7 +401,7 @@ class Setup:
                 self.keep({"address": server.address, "key": server.key, "model": model, "extra": extra,
                            "works": bool(self.kept and self.kept["works"])})
                 self.end_child()
-                last = {"fine": True, "slow": seconds > SLOW}
+                self.last, self.trying = {"fine": True, "slow": seconds > SLOW, "id": number}, None
             self.wake.set()
         except Failed as e:
             last = {"fine": False, "words": str(e)}
@@ -443,11 +427,7 @@ class Setup:
             if self.trying:
                 self.trying[0].stop()
             self.trying = self.last = None
-            if self.kept:
-                with SAVING, self.alerts.SOUND:
-                    if self.kept["works"]:
-                        self.choose(ends)   # first this: until the rest is done, alerts only get louder
-                    self.keep(None)
+            self.keep(None)
             self.end_child()
 
     def shown(self, config):
@@ -455,7 +435,7 @@ class Setup:
         kept, trying = self.kept, self.trying
         d = {"by": "file" if self.fixed else "page" if kept else "none"}
         if kept and not self.fixed:
-            d.update(model=kept["model"], cloud=is_cloud(kept["model"]), up=self.up, works=self.up and kept["works"], frigate=self.frigate(config))
+            d.update(model=kept["model"], cloud=is_cloud(kept["model"]), up=self.up, works=self.up and kept["works"], broken=self.failures > 1, frigate=self.frigate(config))
         if trying:
             d.update(trying=trying[1], id=trying[2])
         elif self.last:
@@ -471,8 +451,7 @@ class Setup:
         if not isinstance(config, dict):
             return "restarting" if since < 180 else "down"
         mine = lambda g: isinstance(g, dict) and g.get("enabled") and g.get("prompt") == PROMPT
-        ours = re.compile(rf"https?://[^/]+:{urllib.parse.urlsplit(self.alerts.DESCRIBE_URL).port}/v1/?")
-        if any(isinstance(g, dict) and "descriptions" in (g.get("roles") or []) and ours.fullmatch(str(g.get("base_url")))
+        if any(isinstance(g, dict) and "descriptions" in (g.get("roles") or []) and self.leads_here(str(g.get("base_url")))
                for g in (config.get("genai") or {}).values()) \
                 and any(mine((c.get("objects") or {}).get("genai")) for c in config.get("cameras", {}).values()):
             return "ready"
@@ -481,12 +460,22 @@ class Setup:
         written = self.written()
         if written is None:
             return "down"
-        if PROMPT in written:
+        if self.has_ours(written):
             return "saved"
         active = any(((c.get("objects") or {}).get("genai") or {}).get("enabled") for c in (config, *config.get("cameras", {}).values()))
         if config.get("genai") or active or re.search(r"^[^#\n]*\bgenai\b", written, re.M):   # also when it is switched off
             return "other"
         return "byhand" if self.alerts.DESCRIBE_KEY else "empty"
+
+    def leads_here(self, address):
+        if self.alerts.DESCRIBE_KEY:   # set up by hand, so Frigate may know this machine by another name
+            return bool(re.fullmatch(rf"https?://[^/]+:{urllib.parse.urlsplit(self.alerts.DESCRIBE_URL).port}/v1/?", address))
+        return address.rstrip("/") == self.alerts.DESCRIBE_URL + "/v1"
+
+    def has_ours(self, written):
+        lines = [line.partition(" #")[0].strip() for line in written.splitlines() if not line.lstrip().startswith("#")]
+        said = lambda name, value: any(re.fullmatch(rf"""{name}: *["']?{re.escape(value)}["']?""", line) for line in lines)
+        return said("prompt", PROMPT) and said("base_url", self.alerts.DESCRIBE_URL + "/v1")
 
     def written(self):
         """Frigate's settings file as it is saved now; None when it can't be read."""
@@ -497,7 +486,7 @@ class Setup:
             return None
 
     def tell_frigate(self, method, path, body, lasts=20):
-        """True or False as Frigate says; None when there was no proper answer. The same calls that its own pages make."""
+        """True or False as Frigate says, "odd" when it had a fault of its own, None when no proper answer came. The same calls that its own pages make."""
         request = urllib.request.Request(self.alerts.FRIGATE + path, json.dumps(body).encode(), {
             "Content-Type": "application/json", "X-CSRF-TOKEN": "1"}, method=method)
         try:
@@ -506,7 +495,7 @@ class Setup:
             return isinstance(said, dict) and said.get("success") is True
         except urllib.error.HTTPError as e:
             e.close()
-            return False if e.code < 500 else None
+            return False if e.code < 500 else "odd"
         except (OSError, ValueError, http.client.HTTPException):
             return None
 
@@ -519,7 +508,7 @@ class Setup:
             if not self.up:
                 raise Failed("The AI part isn’t running yet. Try again in a moment.")
             base = self.alerts.DESCRIBE_URL + "/v1"
-            if not self.tell_frigate("POST", "/api/genai/probe", {"provider": "openai", "base_url": base, "api_key": "none"}):
+            if True is not self.tell_frigate("POST", "/api/genai/probe", {"provider": "openai", "base_url": base, "api_key": "none"}):
                 raise Failed("Frigate can’t reach TwoKnock. That happens when Frigate runs in Docker with a network of its own. "
                              "See “Frigate in Docker” in the README. Nothing was changed.")
             try:
@@ -528,17 +517,17 @@ class Setup:
                 state = "down"
             if state not in ("empty", "saved"):
                 raise Failed("Frigate isn’t answering. Try again." if state == "down" else "Frigate’s settings have changed. Nothing was done.")
-            if state == "empty" and not self.tell_frigate("PUT", "/api/config/set", {"requires_restart": 1, "config_data": {
+            if state == "empty":
+                said = self.tell_frigate("PUT", "/api/config/set", {"requires_restart": 1, "config_data": {
                     "genai": {"twoknock": {"provider": "openai", "base_url": base, "api_key": "none", "model": "twoknock", "roles": ["descriptions"]}},
                     "objects": {"genai": {"enabled": True, "objects": ["person"], "prompt": PROMPT,
-                                          "send_triggers": {"tracked_object_end": False, "after_significant_updates": 4}}}}}):
-                written = self.written()   # look what really happened
-                if written is None:
-                    raise Failed("Frigate stopped answering, so it isn’t clear whether it has the settings. Look again in a minute.")
-                if PROMPT not in written:
+                                          "send_triggers": {"tracked_object_end": False, "after_significant_updates": 4}}}}})
+                if said is False:
                     raise Failed("Frigate did not accept the settings. Nothing was changed.")
+                if not self.has_ours(self.written() or ""):   # look what really happened
+                    raise Failed("It isn’t clear whether Frigate has saved the settings. Look again in a minute.")
             self.alerts.log("the AI settings are in Frigate; asking it to restart")
-            if self.tell_frigate("POST", "/api/restart", {}) is False:
+            if self.tell_frigate("POST", "/api/restart", {}) in (False, "odd"):
                 raise Failed("The settings are in Frigate now. Restart Frigate yourself to start using them.")
             self.restarted = time.monotonic()   # no answer at all is normal too: it may already be stopping
         finally:
