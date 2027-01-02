@@ -20,6 +20,20 @@ Want it the other way round? The **launcher**, a small settings page, lets you c
 > - **Snapshots leave your home.** Every alert, with its picture and text, goes through [Pushover](https://pushover.net), an outside service. If you point the AI part at a cloud model, pictures go there too.
 > - Tell the people you live with, and follow the rules about cameras where you live.
 
+## Use your own AI
+
+You need a program that runs an AI model at home. [Ollama](https://ollama.com/download) and [LM Studio](https://lmstudio.ai) are two free ones. Install one and download a model in it. Any other server that speaks the OpenAI-style language works too; that one is called **Custom Server** here.
+Here the model has to be able to look at pictures. Such models often have "vision" or "VL" in their name.
+
+1. Set up the alerts first, with the [launcher](#choose-what-is-loud-the-launcher-optional) on.
+2. Open the launcher page and press **Connect your AI**. TwoKnock looks for AI programs on the computer it runs on.
+3. Pick a model. TwoKnock shows it two drawn pictures, to make sure it can really see.
+4. Press **Set it up in Frigate**. TwoKnock adds the needed settings to Frigate and restarts it.
+
+There is no file to edit for this part. The descriptions begin with the next person Frigate sees. In LM Studio, switch on the server in the **Developer** tab first. If your AI runs on another computer at home, press **Custom Server** and type its address. More about it is under [Set up the AI descriptions](#set-up-the-ai-descriptions-optional).
+
+The same AI can serve [PorchLeaf](https://github.com/Myka-ai-dev/PorchLeaf#use-your-own-ai) (the dashboard with chat) and [LookupLantern](https://github.com/Myka-ai-dev/LookupLantern#use-your-own-ai) (web lookup).
+
 ## What is in here
 
 | File | What it does |
@@ -27,6 +41,7 @@ Want it the other way round? The **launcher**, a small settings page, lets you c
 | `alerts.py` | Watches Frigate and sends the alerts. Python only, nothing to install. |
 | `describe.py` | Optional. Makes the AI descriptions with a vision model of your choice. |
 | `launcher.py`, `launcher.html` | Optional. The page that sets what is loud, silent or off. |
+| `connect.py` | Connects an AI from that page. |
 | `common.py` | Settings and checks that both use. |
 | `settings.env.example` | Example settings with invented camera names. |
 | `examples/` | The Frigate settings for the AI part, and two systemd service files. |
@@ -54,7 +69,7 @@ Other projects send Frigate alerts to phones too, some with AI text, for example
 - Frigate. This was used with version **0.18.4** only. Recording and snapshots must be on (without recording Frigate makes no alerts), and people must count as *alerts* in Frigate's review settings.
 - Python 3.9 or newer (tested with 3.14 on Linux only).
 - A Pushover account, its phone app, and an application token from their site.
-- For the AI part: Pillow, and a server with a vision model that speaks the OpenAI chat format (`/v1/chat/completions` with pictures). Many local model servers do.
+- For the AI part: Pillow (on Debian and Ubuntu: `sudo apt install python3-pil`, or see `requirements.txt`), and a server with a vision model that speaks the OpenAI chat format (`/v1/chat/completions` with pictures). Many local model servers do.
 
 The programs use Frigate's port 5000 and, for the AI part, go2rtc's port 1984. **Neither asks for a password.** Keep both reachable from the same machine only, never from the internet.
 
@@ -83,12 +98,28 @@ Set `ALERT_PAGE=1`, restart `alerts.py` and open `http://127.0.0.1:8095` on the 
 - the same for all cameras, or different for one camera
 - how long to wait for the AI description
 - quiet hours, when everything arrives silently
+- the AI that writes the descriptions
 
 A choice counts within seconds, without a restart. Choices are saved in the `state` folder and win over `settings.env`. Delete `choices.json` there and restart to go back. The page tells you when your choices leave a camera without any sound for a person.
 
 **To open it from your phone**, set `ALERT_PAGE_HOST` to an address of this machine and `ALERT_PAGE_KEY` to a long password. The browser asks for it; any user name is fine. It travels unencrypted, so use it on a network you trust, or put the page behind something that adds https. Never open it to the internet.
 
 ## Set up the AI descriptions (optional)
+
+### With buttons
+
+The steps are under [Use your own AI](#use-your-own-ai). Good to know:
+
+- It looks at four places on its own computer: ports 11434 (Ollama), 1234 (LM Studio), 8080 and 8090 (llama.cpp and others). It never searches your network, and it only connects an AI at home.
+- `alerts.py` then starts and stops `describe.py` by itself. You don't need a second program or service.
+- **Nothing gets quieter too early.** Until Frigate has really received a first description, you keep getting one loud alert. After that, the first notice is silent and the description is loud.
+- **The Frigate button** first checks that Frigate can reach TwoKnock. Then it adds what is in `examples/frigate.yml`, apart from the recording and snapshot lines, and restarts Frigate the way Frigate's own Restart button does. In Docker, Frigate only comes back by itself if its container has a restart policy. If Frigate already has AI settings of its own, TwoKnock leaves them alone and you do that part by hand.
+- **Keep the model loaded.** Ollama unloads a model after 5 quiet minutes, and then a description can come too late. Starting it with `OLLAMA_KEEP_ALIVE=-1` prevents that.
+- **Disconnect** stops `describe.py` and gives you one loud alert again. The settings stay in Frigate. They do no harm, and a next AI can use them.
+- The address, the model and the key are in `ai.json` in the `state` folder, which only the user who runs TwoKnock can read. The page never shows the key.
+- `VISION_URL` or `ALERT_AI=1` in the settings always wins. The page then says so and changes nothing.
+
+### By hand
 
 1. Start your vision model server.
 2. In `settings.env`, set `VISION_URL` (up to and including `/v1`), `VISION_MODEL` and `ALERT_AI=1`.
@@ -202,6 +233,7 @@ So a broken feed can cost you alerts. Leave it off if you don't need it.
 - It refuses to send pictures over plain `http://` to a public internet address, and warns for other addresses outside this machine. It does not follow redirects, so a model server can't pass your pictures or key on that way.
 - It takes only pictures sent inside the request. It never fetches a picture from an address in a request.
 - `DESCRIBE_KEY` travels unencrypted. Use it on a network you trust.
+- Anyone who can open the launcher page can change the alerts, connect an AI and add the AI settings to Frigate. That is why it is only open on its own machine, or needs a password.
 - `.gitignore` leaves out settings, keys, saved state and pictures. Still look at what you commit.
 
 ## Tests
@@ -214,8 +246,9 @@ They need Pillow. They use made-up pictures and fake servers on `127.0.0.1`, and
 
 ## What has not been tested
 
-This is a cleaned-up copy of alerts that run in one home. The tests pass, and it was run with a real Frigate 0.18.4 that watched a stock video of people walking. Pushover and the AI model were stand-ins in that run. Not tested at all:
+This is a cleaned-up copy of alerts that run in one home. The tests pass, and it was run with a real Frigate 0.18.4 that watched a stock video of people walking. Pushover and the AI model were stand-ins in that run. The buttons that connect an AI and set up Frigate were tried with a real Frigate 0.18.4 too, also with a pretend AI. Not tested at all:
 
+- the **Connect your AI** button with a real Ollama, LM Studio or llama.cpp
 - this copy with the real Pushover service, a real vision model or a real camera
 - other Frigate versions than 0.18.4, and other cameras and layouts
 - Windows, macOS, other Python versions than 3.14, and running it inside Docker

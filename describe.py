@@ -24,9 +24,11 @@ import io
 import ipaddress
 import json
 import math
+import os
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
@@ -681,7 +683,15 @@ def make_server(host, port):
     return Server((host, port), Handler)
 
 
+def end_with_parent():
+    """Started by alerts.py (see connect.py): when that stops, however it stops, this pipe closes and this program ends too."""
+    sys.stdin.buffer.read()
+    os._exit(0)
+
+
 if __name__ == "__main__":
+    if os.environ.get("TWOKNOCK_HELPER") == "1":
+        threading.Thread(target=end_with_parent, daemon=True).start()
     for warning in check_settings():
         log(warning=warning)
     server = make_server(HOST, PORT)

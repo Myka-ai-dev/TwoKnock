@@ -4,7 +4,7 @@
 Step 1: a quiet notice with a snapshot as soon as Frigate reports a person.
 Step 2: a loud one with the AI description, or a loud plain one when the description is late.
 With ALERT_AI=0 there is one loud notice and no second step.
-With ALERT_PAGE=1 a small web page changes what is loud, silent or off; see launcher.py.
+With ALERT_PAGE=1 a small web page changes what is loud, silent or off, and can connect an AI; see launcher.py.
 
   alerts.py          run forever
   alerts.py --test   send one test alert and exit
@@ -35,7 +35,7 @@ POLL = common.number("ALERT_POLL_SECONDS", 1, 1, 60, float)
 OFFLINE_AFTER = common.number("CAMERA_OFFLINE_SECONDS", 180, 0, 86400)   # 0: no offline messages
 MUTED = common.names("ALERT_MUTED_CAMERAS")
 REQUIRE_ZONE = common.switch("ALERT_REQUIRE_ZONE")
-AI = common.switch("ALERT_AI")
+AI = common.switch("ALERT_AI")   # connect.py changes it when an AI is connected on the page
 AI_WAIT = common.number("ALERT_AI_WAIT_SECONDS", 90, *common.WAIT_RANGE)
 PAGE = common.switch("ALERT_PAGE")
 PAGE_HOST, PAGE_PORT = common.text("ALERT_PAGE_HOST", "127.0.0.1"), common.number("ALERT_PAGE_PORT", 8095, 1, 65535)
@@ -47,7 +47,7 @@ if PAGE_KEY and len(PAGE_KEY) < 12:
 CONTROL_URL = common.address("ALERT_CONTROL_URL")
 # describe.py on this machine. Set it to nothing when the descriptions come from somewhere else.
 DESCRIBE_URL = common.address("ALERT_DESCRIBE_URL", f"http://127.0.0.1:{common.number('DESCRIBE_PORT', 11436, 1, 65535)}")
-DESCRIBE_KEY = common.secret("DESCRIBE_KEY") if AI and DESCRIBE_URL else ""
+DESCRIBE_KEY = common.secret("DESCRIBE_KEY") if (AI or PAGE) and DESCRIBE_URL else ""
 # Not checked: the link is only passed on to the phone, so app links such as myapp:// are fine too.
 LINK, LINK_TITLE = common.text("ALERT_LINK_URL"), common.text("ALERT_LINK_TITLE", "Open Frigate")
 TIME_FORMAT = common.text("ALERT_TIME_FORMAT", "%H:%M")
@@ -101,13 +101,12 @@ QUIET = quiet_hours(common.text("ALERT_QUIET_HOURS"))
 
 
 # What is loud, silent or off. Without the settings page nothing is ever chosen and the normal levels count.
-NORMAL = {"first": "silent" if AI else "loud", "ai": "loud", "offline": "loud", "online": "loud"}
 CHOICES = {"now": common.read_choices(None)}   # replaced as a whole by launcher.py, never changed in place
 
 
 def level(cam, kind):
     levels = CHOICES["now"]["levels"]
-    return levels.get(cam, {}).get(kind) or levels.get("*", {}).get(kind) or NORMAL[kind]
+    return levels.get(cam, {}).get(kind) or levels.get("*", {}).get(kind) or ("silent" if kind == "first" and AI else "loud")
 
 
 def ai_wait():
